@@ -183,7 +183,7 @@ namespace Singularity.Apps.Tasks {
             return l;
         }
 
-        public void share_list (TaskList list, Gtk.Widget anchor) {
+        public void share_list (TaskList list, Sit.Widget anchor) {
             var l = links[list.id];
             if (l == null) {
                 var doc = new Singularity.Collab.Document ();
@@ -201,7 +201,7 @@ namespace Singularity.Apps.Tasks {
             if (l != null) l.session.stop.begin ();
         }
 
-        public void send_task (Task t, Gtk.Widget anchor) {
+        public void send_task (Task t, Sit.Widget anchor) {
             string text = t.notes != "" ? "%s\n\n%s".printf (t.title, t.notes) : t.title;
             Singularity.Collab.send_to (anchor, "Task", t.title, Singularity.Collab.Shared.encode (task_json (t)), text, (person) => {
                 status (_("Sent to %s").printf (person.name));

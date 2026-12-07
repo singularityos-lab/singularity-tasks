@@ -2,7 +2,7 @@ using Singularity.Accounts;
 using Singularity.Apps.Tasks;
 
 int main (string[] args) {
-    Gtk.init ();
+    Sit.init ();
     assert (Environment.get_variable ("DISPLAY") == null);
     assert (Environment.get_variable ("SINGULARITY_SYSTEM_BUS") == Environment.get_variable ("DBUS_SYSTEM_BUS_ADDRESS"));
     assert (args.length == 3);

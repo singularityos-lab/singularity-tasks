@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Apps.Tasks;
 
 namespace SingularityTasksWidget {
@@ -55,7 +55,7 @@ namespace SingularityTasksWidget {
         }
 
         public static Widget row (Singularity.Apps.Tasks.Task t, DateTime now) {
-            var row = new Gtk.Box (Orientation.HORIZONTAL, 8);
+            var row = new Sit.Box (Orientation.HORIZONTAL, 8);
             row.add_css_class ("overview-tasks-row");
             var check = new CheckButton ();
             check.valign = Align.CENTER;
@@ -77,7 +77,7 @@ namespace SingularityTasksWidget {
             open.has_frame = false;
             open.hexpand = true;
             open.add_css_class ("overview-tasks-title");
-            var texts = new Gtk.Box (Orientation.VERTICAL, 0);
+            var texts = new Sit.Box (Orientation.VERTICAL, 0);
             var title = new Label (t.title != "" ? t.title : _("Untitled Task"));
             title.xalign = 0;
             title.ellipsize = Pango.EllipsizeMode.END;

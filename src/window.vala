@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Tasks {
@@ -1299,7 +1299,7 @@ namespace Singularity.Apps.Tasks {
                 string text = ICal.export (items, store, l != null ? l.name : null, new DateTime.now_utc ());
                 yield file.replace_contents_async (text.data, null, false, FileCreateFlags.REPLACE_DESTINATION, null, null);
             } catch (Error e) {
-                if (!(e is Gtk.DialogError)) show_error (_("Could Not Export"), e.message);
+                if (!(e is Sit.DialogError)) show_error (_("Could Not Export"), e.message);
             }
         }
 

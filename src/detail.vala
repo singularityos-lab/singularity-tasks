@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Tasks {
@@ -440,7 +440,7 @@ namespace Singularity.Apps.Tasks {
                 quick.append (b);
             }
             box.append (quick);
-            var cal = new Gtk.Calendar ();
+            var cal = new Sit.Calendar ();
             if (task.due != null) cal.select_day (task.due.to_local ());
             cal.day_selected.connect (() => {
                 pop.popdown ();

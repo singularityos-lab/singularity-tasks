@@ -64,7 +64,7 @@ public class TasksBadgePlugin : Object, Singularity.Plugin {
         emit (0);
     }
 
-    public Gtk.Widget? get_settings_widget () {
+    public Sit.Widget? get_settings_widget () {
         return null;
     }
 
