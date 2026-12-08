@@ -88,7 +88,7 @@ namespace Singularity.Apps.Tasks {
                     throw new IOError.INVALID_DATA (_("Resume this transfer with its original account"));
                 }
                 if (text (journal, "snapshot", true) != source_snapshot ()) {
-                    throw new IOError.BUSY (_("The local list changed since the transfer. Its original remains available; review the destination before continuing."));
+                    throw new IOError.BUSY (_("The local list changed after the transfer started. The original is kept; check the destination before continuing."));
                 }
                 if (!journal.has_member ("acknowledgements") || journal.get_member ("acknowledgements").get_node_type () != Json.NodeType.OBJECT) {
                     throw new IOError.INVALID_DATA (_("The list transfer acknowledgements are damaged"));
@@ -114,7 +114,7 @@ namespace Singularity.Apps.Tasks {
                 if (t.uid == "" || !uids.add (t.uid)) throw new IOError.INVALID_DATA (_("The list contains an empty or repeated task identifier"));
                 if (t.parent_uid != "" && snapshot.find (t.parent_uid) == null) throw new IOError.INVALID_DATA (_("A task's parent is missing from the list"));
                 if (snapshot.depth (t) >= 64) throw new IOError.INVALID_DATA (_("The list contains a circular task hierarchy"));
-                if (t.title.char_count () > 1024 || t.notes.char_count () > 8192) throw new IOError.INVALID_DATA (_("A task exceeds Google's title or notes limit. The local list has been kept."));
+                if (t.title.char_count () > 1024 || t.notes.char_count () > 8192) throw new IOError.INVALID_DATA (_("A task exceeds Google's title or notes limit. The local list is kept."));
                 result.add (t);
             }
             result.sort ((a, b) => {
@@ -157,10 +157,10 @@ namespace Singularity.Apps.Tasks {
                 RemoteCollection? matched = null;
                 foreach (var remote in found) {
                     if (ids.contains (remote.id) || remote.name != source.name) continue;
-                    if (matched != null) throw new IOError.BUSY (_("More than one destination matches the interrupted creation. The local list has been kept."));
+                    if (matched != null) throw new IOError.BUSY (_("Several destinations match the interrupted transfer. The local list is kept."));
                     matched = remote;
                 }
-                if (matched == null) throw new IOError.BUSY (_("The previous creation has no confirmed destination yet. Retry when the account shows it; the local list has been kept."));
+                if (matched == null) throw new IOError.BUSY (_("The account has not confirmed the destination yet. Retry once it appears. The local list is kept."));
                 journal.set_object_member ("destination", matched.to_descriptor ());
                 journal.set_boolean_member ("creation-pending", false);
                 save ();
@@ -199,10 +199,10 @@ namespace Singularity.Apps.Tasks {
                 var response = yield http.send_ok ("GET", base_url + "lists/" + Uri.escape_string (text (remote.to_descriptor (), "remote-id", true), null, false) + "/tasks/" + Uri.escape_string (id, null, false), null, null, null, cancellable);
                 var item = response.json_object ();
                 if (!matches (item, body, parent)) continue;
-                if (match != null) throw new IOError.BUSY (_("More than one task matches the interrupted upload. The local list has been kept."));
+                if (match != null) throw new IOError.BUSY (_("Several tasks match the interrupted upload. The local list is kept."));
                 match = item;
             }
-            if (match == null) throw new IOError.BUSY (_("The previous task upload has no confirmed acknowledgement yet. The local list has been kept; no duplicate was sent."));
+            if (match == null) throw new IOError.BUSY (_("The account has not confirmed the last upload yet. The local list is kept and no duplicate was sent."));
             text (match, "id", true);
             acknowledgements.set_object_member (t.uid, match);
             journal.set_string_member ("inflight", "");
@@ -212,7 +212,7 @@ namespace Singularity.Apps.Tasks {
         public async string run (Cancellable? cancellable = null) throws Error {
             DirUtils.create_with_parents (Path.get_dirname (path), 0700);
             int fd = transfer_open (Path.build_filename (Path.get_dirname (path), "transfer.lock"), TRANSFER_O_RDWR | TRANSFER_O_CREAT | TRANSFER_O_CLOEXEC, 0600);
-            if (fd < 0) throw new IOError.FAILED (_("The transfer lock could not be opened"));
+            if (fd < 0) throw new IOError.FAILED (_("Couldn't open the transfer lock"));
             if (transfer_flock (fd, TRANSFER_LOCK_EX | TRANSFER_LOCK_NB) != 0) {
                 transfer_close (fd);
                 throw new IOError.BUSY (_("Another list transfer is still running"));
@@ -275,22 +275,22 @@ namespace Singularity.Apps.Tasks {
                 }
                 string id = text (acknowledgements.get_object_member (t.uid), "id", true);
                 var accepted = yield http.send_ok ("GET", url + "/" + Uri.escape_string (id, null, false), null, null, null, cancellable);
-                if (!matches (accepted.json_object (), body, parent)) throw new IOError.INVALID_DATA (_("The destination task differs from the local task. The local list has been kept."));
+                if (!matches (accepted.json_object (), body, parent)) throw new IOError.INVALID_DATA (_("The destination task differs from the local one. The local list is kept."));
                 string position = text (accepted.json_object (), "position", true);
-                if (positions.has_key (parent) && strcmp (positions[parent], position) >= 0) throw new IOError.INVALID_DATA (_("The destination order differs from the local list. The local list has been kept."));
+                if (positions.has_key (parent) && strcmp (positions[parent], position) >= 0) throw new IOError.INVALID_DATA (_("The destination order differs from the local list. The local list is kept."));
                 positions[parent] = position;
                 previous[parent] = id;
             }
             if (cancellable != null) cancellable.set_error_if_cancelled ();
             bool synced = yield collection.sync (cancellable);
-            if (!synced || collection.pending_changes () != 0) throw new IOError.FAILED (_("The acknowledged destination could not be saved locally: %s").printf (collection.last_error));
+            if (!synced || collection.pending_changes () != 0) throw new IOError.FAILED (_("Can't save the confirmed destination: %s").printf (collection.last_error));
             var persisted = new SyncedCollection (owner.account.id, remote, ContentKind.TASKS, owner.directory);
             foreach (var t in tasks) {
                 string id = text (acknowledgements.get_object_member (t.uid), "id", true);
                 var item = persisted.get_item (id);
-                if (item == null || item.href != id || item.state != SyncState.CLEAN) throw new IOError.FAILED (_("A task acknowledgement is missing from the saved destination. The local list has been kept."));
+                if (item == null || item.href != id || item.state != SyncState.CLEAN) throw new IOError.FAILED (_("A task confirmation is missing from the destination. The local list is kept."));
             }
-            if (source_snapshot () != text (journal, "snapshot", true)) throw new IOError.BUSY (_("The local list changed during transfer and has been kept"));
+            if (source_snapshot () != text (journal, "snapshot", true)) throw new IOError.BUSY (_("The local list changed during the transfer and is kept"));
             string destination_id = OnlineTasks.list_id_for (owner.account, collection);
             var metadata = new TransferMetadata ();
             metadata.load ();

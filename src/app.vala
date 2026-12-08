@@ -500,7 +500,7 @@ namespace Singularity.Apps.Tasks {
                 if (save_failed) return;
                 save_failed = true;
                 var w = get_active_window () as TasksWindow;
-                if (w != null) w.show_error (_("Your Tasks Could Not Be Saved"), e.message);
+                if (w != null) w.show_error (_("Can't Save Your Tasks"), e.message);
             }
         }
 

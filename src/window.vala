@@ -82,7 +82,7 @@ namespace Singularity.Apps.Tasks {
             refresh ();
             if (app.load_error != null) {
                 Idle.add (() => {
-                    show_error (_("Your Tasks Could Not Be Read"), app.load_error);
+                    show_error (_("Can't Read Your Tasks"), app.load_error);
                     app.load_error = null;
                     return Source.REMOVE;
                 });
@@ -93,7 +93,7 @@ namespace Singularity.Apps.Tasks {
             var wp = new WelcomePage ();
             wp.app_icon_name = "dev.sinty.tasks";
             wp.title = _("Tasks");
-            wp.subtitle = _("Plan what to do today and later, in lists of your own");
+            wp.subtitle = _("To-do lists with due dates, subtasks and reminders");
             wp.add_action ("text-x-generic", _("New List"), _("Start a list of things to do"), () => new_list ());
             wp.add_action ("text-calendar", _("Import"), _("Tasks from an iCalendar file of another app"), () => import_file ());
             return wp;
@@ -430,7 +430,7 @@ namespace Singularity.Apps.Tasks {
             } else if (view == TRASH) {
                 heading = _("Trash");
                 items.add_all (store.trashed_roots ());
-                sub = items.size > 0 ? _("Deleted tasks stay here until the trash is emptied") : "";
+                sub = items.size > 0 ? _("Trash") : "";
             } else {
                 var l = current_list ();
                 heading = l != null ? l.name : "";
@@ -509,7 +509,7 @@ namespace Singularity.Apps.Tasks {
             if (query != "") {
                 empty.icon_name = "system-search";
                 empty.title = _("No Matching Tasks");
-                empty.description = _("Try other words, or #tag to find tasks with a tag.");
+                empty.description = _("Search by word or #tag.");
                 var clear = new Button.with_label (_("Clear Search"));
                 clear.add_css_class ("pill");
                 clear.add_css_class ("suggested-action");
@@ -526,18 +526,18 @@ namespace Singularity.Apps.Tasks {
             page.app_icon_name = "dev.sinty.tasks";
             if (view == TODAY) {
                 page.title = _("Nothing Due Today");
-                page.subtitle = _("Tasks due today or earlier show up here.");
+                page.subtitle = "";
                 page.add_action ("document-new", _("New Task"), _("Write it down, with a date such as today or friday"), () => focus_add ());
                 page.add_action ("x-office-calendar", _("Upcoming"), _("Tasks with a due date after today"), () => select_view (UPCOMING));
             } else if (view == UPCOMING) {
                 page.title = _("Nothing Coming Up");
-                page.subtitle = _("Tasks with a due date after today show up here.");
+                page.subtitle = _("Nothing upcoming.");
                 page.add_action ("document-new", _("New Task"), _("Write it down, with a date such as tomorrow or next week"), () => focus_add ());
                 page.add_action ("x-office-calendar", _("Today"), _("Tasks due today or earlier"), () => select_view (TODAY));
             } else if (view == TRASH) {
                 page.app_icon_name = "user-trash";
                 page.title = _("Trash Is Empty");
-                page.subtitle = _("Deleted tasks are kept here until you empty the trash.");
+                page.subtitle = "";
                 page.add_action ("x-office-calendar", _("Today"), _("Tasks due today or earlier"), () => select_view (TODAY));
             } else {
                 var l = current_list ();
@@ -545,12 +545,12 @@ namespace Singularity.Apps.Tasks {
                 if (l != null) foreach (var t in store.tasks) if (t.list_id == l.id && !t.trashed && t.completed) hidden = true;
                 if (hidden) {
                     page.title = _("All Done");
-                    page.subtitle = _("Every task in this list is done.");
+                    page.subtitle = "";
                     page.add_action ("text-x-generic", _("Show Done Tasks"), _("See what you finished in this list"), () => app.activate_action ("show-completed", null));
                     page.add_action ("document-new", _("New Task"), _("Add another one to this list"), () => focus_add ());
                 } else {
                     page.title = _("No Tasks");
-                    page.subtitle = _("Nothing to do in this list yet.");
+                    page.subtitle = "";
                     page.add_action ("document-new", _("New Task"), _("Write it down, with a date such as today or friday"), () => focus_add ());
                     page.add_action ("text-calendar", _("Import"), _("Tasks from an iCalendar file of another app"), () => import_file ());
                 }
@@ -869,7 +869,7 @@ namespace Singularity.Apps.Tasks {
             var l = store.list (t.list_id);
             if (l != null && l.online) {
                 var dlg = new ConfirmDialog (app, _("Delete %s?").printf (t.title != "" ? t.title : _("This Task")), "user-trash-symbolic",
-                    _("The task and its subtasks are deleted from %s and cannot be restored.").printf (l.account_name), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                    _("Permanently deletes the task and its subtasks from %s.").printf (l.account_name), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
                 dlg.transient_for = this;
                 dlg.modal = true;
                 dlg.response.connect ((r) => {
@@ -909,7 +909,7 @@ namespace Singularity.Apps.Tasks {
 
         private void confirm_purge (Task t) {
             var dlg = new ConfirmDialog (app, _("Delete %s Forever?").printf (t.title != "" ? t.title : _("This Task")), "user-trash-symbolic",
-                _("The task and its subtasks cannot be restored afterwards."), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                _("Permanently deletes the task and its subtasks."), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.response.connect ((r) => {
@@ -924,7 +924,7 @@ namespace Singularity.Apps.Tasks {
             int n = store.count_trashed ();
             if (n == 0) return;
             var dlg = new ConfirmDialog (app, _("Empty the Trash?"), "user-trash-symbolic",
-                ngettext ("%d task will be deleted forever.", "%d tasks will be deleted forever.", n).printf (n), _("Empty Trash"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                ngettext ("%d task will be deleted forever.", "Permanently deletes %d tasks.", n).printf (n), _("Empty Trash"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.response.connect ((r) => {
@@ -1139,7 +1139,7 @@ namespace Singularity.Apps.Tasks {
             foreach (var owner in owners) options.add (new Singularity.Core.AppSettingOption () { id = owner.account.id, label = owner.account.display_name });
             if (options.size == 0) return;
             var dlg = new ConfirmDialog (app, source != null ? _("Move %s to an Account?").printf (source.name) : _("New List"), null,
-                source != null ? _("Google stores due dates without a time. Recurrence, reminders, tags and priorities stay on this device. The local list is kept until every task is accepted.") : null,
+                source != null ? _("Google keeps due dates without times. Recurrence, reminders, tags and priorities stay on this device. The local list stays until every task is accepted.") : null,
                 source != null ? _("Move List") : _("Create"), ConfirmDialog.ActionStyle.SUGGESTED);
             dlg.transient_for = this;
             dlg.modal = true;
@@ -1189,7 +1189,7 @@ namespace Singularity.Apps.Tasks {
                         select_view ("list:" + id);
                     } catch (Error e) {
                         progress.close_dialog ();
-                        show_error (_("The Local List Has Been Kept"), e.message);
+                        show_error (_("Local List Kept"), e.message);
                     }
                 });
             } else {
@@ -1201,7 +1201,7 @@ namespace Singularity.Apps.Tasks {
                         select_view ("list:" + id);
                     } catch (Error e) {
                         progress.close_dialog ();
-                        show_error (_("The List Could Not Be Created"), e.message);
+                        show_error (_("Can't Create the List"), e.message);
                     }
                 });
             }
@@ -1261,7 +1261,7 @@ namespace Singularity.Apps.Tasks {
                 string calname;
                 var items = ICal.parse (text, out calname);
                 if (items.size == 0) {
-                    show_error (_("No Tasks Found"), _("%s has no tasks in it. Only to-do items (VTODO) are imported, not events.").printf (file.get_basename ()));
+                    show_error (_("No Tasks Found"), _("%s has no to-do items (VTODO). Events are not imported.").printf (file.get_basename ()));
                     return;
                 }
                 string fallback = file.get_basename () ?? _("Imported");

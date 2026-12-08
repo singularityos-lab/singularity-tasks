@@ -13,7 +13,7 @@ namespace Singularity.Apps.Tasks {
 
         public string add_task (string text) throws Error {
             var t = app.quick_add (text, false);
-            if (t == null) throw new IOError.INVALID_ARGUMENT (_("The task could not be added"));
+            if (t == null) throw new IOError.INVALID_ARGUMENT (_("Couldn't add the task"));
             return t.uid;
         }
 

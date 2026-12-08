@@ -177,7 +177,7 @@ namespace Singularity.Apps.Tasks {
             l.session.closed.connect (() => {
                 links.unset (id);
                 queue_save ();
-                status (_("The list is no longer shared"));
+                status (_("List no longer shared"));
             });
             links[list_id] = l;
             return l;

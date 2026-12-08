@@ -189,7 +189,7 @@ namespace Singularity.Apps.Tasks {
                 FileUtils.rename (path, aside);
                 store.lists.clear ();
                 store.tasks.clear ();
-                throw new IOError.INVALID_DATA (_("The saved tasks could not be read and were set aside as %s."), Path.get_basename (aside));
+                throw new IOError.INVALID_DATA (_("Saved tasks were unreadable and moved to %s."), Path.get_basename (aside));
             }
             return true;
         }
