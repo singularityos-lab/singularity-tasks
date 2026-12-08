@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Tasks
-Comment=Plan what to do today and later
+Comment=To-do lists with due dates and reminders
 Exec=singularity-tasks %U
 Icon=dev.sinty.tasks
 Terminal=false
