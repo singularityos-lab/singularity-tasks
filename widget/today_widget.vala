@@ -73,7 +73,7 @@ namespace SingularityTasksWidget {
 
             var file = File.new_for_path (Storage.default_path ());
             try {
-                DirUtils.create_with_parents (Path.get_dirname (file.get_path ()), 0700);
+                DirUtils.create_with_parents (GLib.Path.get_dirname (file.get_path ()), 0700);
                 monitor = file.monitor_file (FileMonitorFlags.WATCH_MOVES, null);
                 monitor.set_rate_limit (200);
                 monitor.changed.connect ((f, other, type) => {

@@ -176,16 +176,16 @@ namespace Singularity.Apps.Tasks {
             keys.key_pressed.connect ((keyval, code, state) => {
                 var tr = list.get_selected_row () as TaskRow;
                 if (tr == null) return false;
-                if (keyval == Gdk.Key.Delete || keyval == Gdk.Key.KP_Delete) {
+                if (keyval == Sit.Key.Delete || keyval == Sit.Key.KP_Delete) {
                     if (tr.task.trashed) confirm_purge (tr.task);
                     else trash_task (tr.task);
                     return true;
                 }
-                if (keyval == Gdk.Key.space && !tr.task.trashed) {
+                if (keyval == Sit.Key.space && !tr.task.trashed) {
                     set_done (tr.task, !tr.task.completed);
                     return true;
                 }
-                if (keyval == Gdk.Key.Menu || (keyval == Gdk.Key.F10 && (state & Gdk.ModifierType.SHIFT_MASK) != 0)) {
+                if (keyval == Sit.Key.Menu || (keyval == Sit.Key.F10 && (state & Sit.ModifierType.SHIFT_MASK) != 0)) {
                     task_menu (tr, 24, tr.get_height () / 2);
                     return true;
                 }
@@ -365,11 +365,11 @@ namespace Singularity.Apps.Tasks {
                 row.tooltip_text = l.status != "" ? "%s\n%s".printf (l.account_name, l.status) : l.account_name;
             }
             var target = l;
-            var drop = new DropTarget (typeof (string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget (typeof (string), Sit.DragAction.MOVE);
             drop.enter.connect ((x, y) => {
-                if (target.read_only) return (Gdk.DragAction) 0;
+                if (target.read_only) return (Sit.DragAction) 0;
                 row.add_css_class ("tasks-drop-list");
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect (() => row.remove_css_class ("tasks-drop-list"));
             drop.drop.connect ((value, x, y) => {
@@ -1062,7 +1062,7 @@ namespace Singularity.Apps.Tasks {
             var menu = new ContextMenu (stack);
             Graphene.Rect bounds;
             if (more_bubble.compute_bounds (stack, out bounds)) {
-                var rect = Gdk.Rectangle ();
+                var rect = Sit.Rectangle ();
                 rect.x = (int) bounds.origin.x;
                 rect.y = (int) bounds.origin.y;
                 rect.width = (int) bounds.size.width;
@@ -1367,7 +1367,7 @@ namespace Singularity.Apps.Tasks {
             list.row_selected.connect (() => sync_actions ());
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, state) => {
-                if (keyval != Gdk.Key.Escape) return false;
+                if (keyval != Sit.Key.Escape) return false;
                 if (pane.reveal_panel) {
                     close_detail ();
                     return true;

@@ -139,11 +139,11 @@ namespace Singularity.Apps.Tasks {
 
             if (task.trashed) return;
             var drag = new DragSource ();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             drag.prepare.connect ((x, y) => {
                 var v = Value (typeof (string));
                 v.set_string (task.uid);
-                return new Gdk.ContentProvider.for_value (v);
+                return new Sit.ContentProvider.for_value (v);
             });
             drag.drag_begin.connect ((d) => add_css_class ("tasks-dragging"));
             drag.drag_end.connect ((d, del) => remove_css_class ("tasks-dragging"));
@@ -151,10 +151,10 @@ namespace Singularity.Apps.Tasks {
             Singularity.Animation.DragLift.attach (drag, this);
 
             if (!tree) return;
-            var drop = new DropTarget (typeof (string), Gdk.DragAction.MOVE);
+            var drop = new DropTarget (typeof (string), Sit.DragAction.MOVE);
             drop.motion.connect ((x, y) => {
                 show_drop (place_for (y));
-                return Gdk.DragAction.MOVE;
+                return Sit.DragAction.MOVE;
             });
             drop.leave.connect (() => apply_drop_class (""));
             drop.drop.connect ((value, x, y) => {

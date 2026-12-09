@@ -51,7 +51,7 @@ namespace SingularityTasksWidget {
     min-height: 30px;
 }
 """);
-            StyleContext.add_provider_for_display (Gdk.Display.get_default (), css, STYLE_PROVIDER_PRIORITY_USER + 1);
+            StyleContext.add_provider_for_display (Sit.Display.get_default (), css, STYLE_PROVIDER_PRIORITY_USER + 1);
         }
 
         public static Widget row (Singularity.Apps.Tasks.Task t, DateTime now) {

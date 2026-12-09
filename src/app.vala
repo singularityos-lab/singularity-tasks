@@ -84,7 +84,7 @@ namespace Singularity.Apps.Tasks {
         }
 
         private static string config_path () {
-            return Path.build_filename (Environment.get_user_config_dir (), "singularity", "tasks.ini");
+            return GLib.Path.build_filename (Environment.get_user_config_dir (), "singularity", "tasks.ini");
         }
 
         private void load_config () {
@@ -104,7 +104,7 @@ namespace Singularity.Apps.Tasks {
             kf.set_string ("tasks", "view", last_view);
             kf.set_string ("tasks", "list", last_list);
             try {
-                DirUtils.create_with_parents (Path.get_dirname (config_path ()), 0700);
+                DirUtils.create_with_parents (GLib.Path.get_dirname (config_path ()), 0700);
                 kf.save_to_file (config_path ());
             } catch (Error e) {
                 warning ("tasks: %s", e.message);
@@ -135,10 +135,10 @@ namespace Singularity.Apps.Tasks {
         protected override void startup () {
             base.startup ();
             TasksIntents.install (this);
-            IconTheme.get_for_display (Gdk.Display.get_default ()).add_resource_path ("/dev/sinty/tasks/icons");
+            IconTheme.get_for_display (Sit.Display.get_default ()).add_resource_path ("/dev/sinty/tasks/icons");
             var provider = new CssProvider ();
             provider.load_from_string (CSS);
-            StyleContext.add_provider_for_display (Gdk.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
+            StyleContext.add_provider_for_display (Sit.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
             load_config ();
             var schemas = SettingsSchemaSource.get_default ();
             if (schemas != null && schemas.lookup ("dev.sinty.tasks", true) != null) {
@@ -787,7 +787,7 @@ label.tasks-detail-title {
         string locale_dir = "/usr/share/locale";
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            locale_dir = Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale");
+            locale_dir = GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale");
         } catch (Error e) {
         }
         Intl.bindtextdomain ("singularity-tasks", locale_dir);
