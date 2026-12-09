@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity;
 using Singularity.Apps.Tasks;
 
@@ -21,15 +21,15 @@ namespace SingularityTasksWidget {
         }
         private WidgetSize[] _sizes;
 
-        public Gtk.Widget create_instance (string instance_id, WidgetSize size, Variant? config) {
+        public Sit.Widget create_instance (string instance_id, WidgetSize size, Variant? config) {
             return new TodayInstance (size);
         }
     }
 
-    public class TodayInstance : Gtk.Box {
+    public class TodayInstance : Sit.Box {
         private FileMonitor? monitor = null;
         private OnlineMirror? online = null;
-        private Gtk.Box list;
+        private Sit.Box list;
         private Label count_label;
         private Entry entry;
         private uint tick_id = 0;
@@ -44,7 +44,7 @@ namespace SingularityTasksWidget {
             vexpand = true;
             max_rows = size.h >= 3 ? 7 : 4;
 
-            var header = new Gtk.Box (Orientation.HORIZONTAL, 6);
+            var header = new Sit.Box (Orientation.HORIZONTAL, 6);
             var title = new Label (_("Today"));
             title.add_css_class ("heading");
             title.xalign = 0;
@@ -55,7 +55,7 @@ namespace SingularityTasksWidget {
             header.append (count_label);
             append (header);
 
-            list = new Gtk.Box (Orientation.VERTICAL, 0);
+            list = new Sit.Box (Orientation.VERTICAL, 0);
             list.vexpand = true;
             append (list);
 

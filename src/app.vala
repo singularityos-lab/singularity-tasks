@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Tasks {
 
@@ -450,15 +450,15 @@ namespace Singularity.Apps.Tasks {
             focus_changed ();
         }
 
-        public string window_kind (Gtk.Window w) {
+        public string window_kind (Sit.Window w) {
             return (w is TasksWindow) ? "tasks" : "";
         }
 
-        public Variant save_window (Gtk.Window w) {
+        public Variant save_window (Sit.Window w) {
             return ((TasksWindow) w).save_migration ();
         }
 
-        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window (string kind, Variant data) throws Error {
             if (kind != "tasks") return null;
             foreach (var old in get_windows ().copy ()) {
                 if (old is TasksWindow) old.destroy ();
