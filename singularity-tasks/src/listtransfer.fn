@@ -1,0 +1,784 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.json as json
+import std.path
+import std.text
+import tasks
+import texts
+import xdg
+
+/// What is known about a list on its way to an account; it survives a restart.
+struct transferJournal {
+    account String
+    source String
+    snapshot String
+    acknowledged col.Map<String>
+    inflight String
+    creationPending bool
+    before texts.List
+    destination Option<services.CalendarRemote>
+    retired bool
+}
+
+struct transferPlan implements col.Cloner<transferPlan> {
+    path String
+    account String
+    source String
+    name String
+    base String
+
+    fn Clone(self) transferPlan {
+        transferPlan {
+            path = text.Copy(self.path)
+            account = text.Copy(self.account)
+            source = text.Copy(self.source)
+            name = text.Copy(self.name)
+            base = text.Copy(self.base)
+        }
+    }
+}
+
+struct transferDone {
+    remote services.CalendarRemote
+    journal transferJournal
+}
+
+fn transferFolder() String { xdg.DataHome() + "/singularity/tasks/transfers" }
+
+fn damaged(name String) String { i18n.Fill1(tasks.Tr("The server response has an invalid %s"), name) }
+
+/// Reads a text of a server answer; a required one cannot be missing, empty or padded.
+fn takeField(&fields json.Object, name String, required bool) Result<String, String> {
+    const value = fields.Take(name) else {
+        if required return .Err(i18n.Fill1(tasks.Tr("The server response has no %s"), name))
+        return .Ok("")
+    }
+    match value {
+        Text(content): {
+            if required && (texts.Trim(content) == "" || texts.Trim(content) != content) return .Err(damaged(name))
+            .Ok(text.Copy(content))
+        }
+        Null: { if required { .Err(damaged(name)) } else { .Ok("") } }
+        _: .Err(damaged(name))
+    }
+}
+
+fn objectOf(data String) Option<own json.Object> { services.CollabDecode(data) }
+
+fn fieldOf(data String, name String, required bool) Result<String, String> {
+    const decoded = objectOf(data) else { return .Err(damaged(name)) }
+    var fields = $decoded
+    takeField(&fields, name, required)
+}
+
+fn writeDestination(&writer sjson.Writer, destination Option<services.CalendarRemote>) void {
+    match destination {
+        Some(remote): {
+            writer.SetMemberName("destination")
+            remote.WriteDescriptor(&writer)
+        }
+        None: {}
+    }
+}
+
+fn depthOf(depths col.Map<i32>, uid String) i32 {
+    var depth = 0
+    discard depths.Visit(uid, fn(value i32) void capture(&depth) { depth = value })
+    depth
+}
+
+fn knownDestination(destination Option<services.CalendarRemote>) Option<services.CalendarRemote> {
+    match destination {
+        Some(known): .Some(known.Clone())
+        None: .None
+    }
+}
+
+fn journalText(journal transferJournal) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writeMember(&writer, "account", journal.account)
+    writeMember(&writer, "source", journal.source)
+    writeMember(&writer, "snapshot", journal.snapshot)
+    writer.SetMemberName("acknowledgements")
+    writer.BeginObject()
+    journal.acknowledged.Each(fn(uid String, item String) void capture(&writer) {
+        writer.SetMemberName(uid)
+        writer.AddRawValue(item)
+    })
+    writer.EndObject()
+    writeMember(&writer, "inflight", journal.inflight)
+    writer.SetMemberName("creation-pending")
+    writer.AddBooleanValue(journal.creationPending)
+    writer.SetMemberName("before")
+    writer.BeginArray()
+    var index = 0
+    while index < journal.before.Len() {
+        writer.AddStringValue(journal.before.At(index))
+        index += 1
+    }
+    writer.EndArray()
+    writeDestination(&writer, journal.destination)
+    if journal.retired {
+        writer.SetMemberName("retired")
+        writer.AddBooleanValue(true)
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn saveJournal(file String, journal transferJournal) Result<void, String> {
+    discard gio.MkdirWithParents(path.Parent(file), 448)
+    match gio.FileSetContentsFull(file, bytes.FromText(journalText(journal)), 3, 384) {
+        Ok: .Ok
+        Err(problem): .Err(text.Copy(problem.Message))
+    }
+}
+
+fn readAcknowledged(&fields json.Object) Result<col.Map<String>, String> {
+    var acknowledged = col.NewMap<String>()
+    const found = sjson.TakeObject(&fields, "acknowledgements") else {
+        return .Err(tasks.Tr("The list transfer acknowledgements are damaged"))
+    }
+    var entries = $found
+    while true {
+        const entry = entries.PopFront() else { break }
+        const json.ObjectEntry { Key as uid Value as item } = entry
+        const written = json.Stringify($item) else { return .Err(tasks.Tr("The list transfer acknowledgements are damaged")) }
+        acknowledged.Set(uid, $written)
+    }
+    .Ok(acknowledged)
+}
+
+fn readJournal(plan transferPlan) Result<transferJournal, String> {
+    const data = gio.ReadTextFile(plan.path, 268435456) else { return .Err(tasks.Tr("The list transfer record is damaged")) }
+    const decoded = objectOf(data) else { return .Err(tasks.Tr("The list transfer record is damaged")) }
+    var fields = $decoded
+    const account = takeField(&fields, "account", true) else problem { return .Err(problem) }
+    const source = takeField(&fields, "source", true) else problem { return .Err(problem) }
+    if account != plan.account || source != plan.source return .Err(tasks.Tr("Resume this transfer with its original account"))
+    const snapshot = takeField(&fields, "snapshot", true) else problem { return .Err(problem) }
+    const acknowledged = readAcknowledged(&fields) else problem { return .Err(problem) }
+    const inflight = takeField(&fields, "inflight", false) else problem { return .Err(problem) }
+    var destination Option<services.CalendarRemote> = .None
+    match fields.Take("destination") {
+        Some(value): {
+            match value {
+                Object(row): {
+                    var described = row
+                    destination = services.CollectionFromDescriptor(plan.account, &described)
+                    if destination.IsNone() return .Err(tasks.Tr("The destination is unavailable"))
+                }
+                _: { return .Err(tasks.Tr("The destination record is damaged")) }
+            }
+        }
+        None: {}
+    }
+    var before = texts.NewList()
+    match sjson.TakeArray(&fields, "before") {
+        Some(found): {
+            var rows = $found
+            while true {
+                const row = rows.PopFront() else { break }
+                const id = sjson.TextOf(row) else { continue }
+                before.Append($id)
+            }
+        }
+        None: {}
+    }
+    .Ok(transferJournal {
+        account = account
+        source = source
+        snapshot = snapshot
+        acknowledged = acknowledged
+        inflight = inflight
+        creationPending = sjson.TakeBool(&fields, "creation-pending", false)
+        before = before
+        destination = destination
+        retired = false
+    })
+}
+
+fn sourceSnapshot(list tasks.TaskList) String {
+    var local = tasks.NewTaskStore()
+    local.Lists.Push(tasks.NewTaskList(list.Id, list.Name))
+    tasksOf(list.Id).Each(fn(index i32, item tasks.Todo) void capture(&local) {
+        discard index
+        if !item.Trashed() { local.Tasks.Push(item.Clone()) }
+    })
+    tasks.SerializeStore(local)
+}
+
+fn openJournal(plan transferPlan, list tasks.TaskList) Result<transferJournal, String> {
+    const now = sourceSnapshot(list)
+    if gio.FileTest(plan.path, gio.FileTestExists()) {
+        const known = readJournal(plan) else problem { return .Err(problem) }
+        if known.snapshot != now {
+            return .Err(tasks.Tr("The local list changed after the transfer started. The original is kept; check the destination before continuing."))
+        }
+        return .Ok(known)
+    }
+    const fresh = transferJournal {
+        account = text.Copy(plan.account)
+        source = text.Copy(plan.source)
+        snapshot = now
+        acknowledged = col.NewMap<String>()
+        inflight = ""
+        creationPending = false
+        before = texts.NewList()
+        destination = .None
+        retired = false
+    }
+    saveJournal(plan.path, fresh) else problem { return .Err(problem) }
+    .Ok(fresh)
+}
+
+fn orderedTasks(snapshot tasks.TaskStore) Result<col.Vec<tasks.Todo>, String> {
+    var uids = col.NewMap<bool>()
+    var depths = col.NewMap<i32>()
+    var index = 0
+    while index < snapshot.Tasks.Len() {
+        const item = col.At(snapshot.Tasks, index)
+        index += 1
+        if item.Uid == "" || uids.Has(item.Uid) return .Err(tasks.Tr("The list contains an empty or repeated task identifier"))
+        uids.Set(item.Uid, true)
+        if item.ParentUid != "" && snapshot.Find(item.ParentUid).IsNone() {
+            return .Err(tasks.Tr("A task's parent is missing from the list"))
+        }
+        const depth = snapshot.Depth(item)
+        if depth >= 64 return .Err(tasks.Tr("The list contains a circular task hierarchy"))
+        if tasks.CharCount(item.Title) > 1024 || tasks.CharCount(item.Notes) > 8192 {
+            return .Err(tasks.Tr("A task exceeds Google's title or notes limit. The local list is kept."))
+        }
+        depths.Set(item.Uid, depth)
+    }
+    var result = col.CloneVec(snapshot.Tasks)
+    result.Sort(fn(left tasks.Todo, right tasks.Todo) i32 capture(depths) {
+        const above = depthOf(depths, left.Uid)
+        const below = depthOf(depths, right.Uid)
+        if above != below return above - below
+        const parent = text.Compare(left.ParentUid, right.ParentUid)
+        if parent != 0 return parent
+        left.Position - right.Position
+    })
+    .Ok(result)
+}
+
+fn googleBody(item tasks.Todo, snapshot tasks.TaskStore) Result<String, String> {
+    var one = col.NewVec<tasks.Todo>()
+    one.Push(item.Clone())
+    match services.TodoToGoogle(tasks.ExportICal(one, snapshot, "", item.Modified)) {
+        Ok(body): .Ok(body)
+        Err(problem): .Err(text.Copy(problem.Message))
+    }
+}
+
+fn sameDay(left String, right String) bool {
+    if left == right return true
+    if text.ByteLen(left) < 10 || text.ByteLen(right) < 10 return false
+    texts.Slice(left, 0, 10) == texts.Slice(right, 0, 10)
+}
+
+fn sameField(response String, body String, name String, required bool) Result<bool, String> {
+    const answered = fieldOf(response, name, required) else problem { return .Err(problem) }
+    const sent = fieldOf(body, name, required) else problem { return .Err(problem) }
+    .Ok(answered == sent)
+}
+
+fn matchesBody(response String, body String, parent String) Result<bool, String> {
+    const title = sameField(response, body, "title", true) else problem { return .Err(problem) }
+    if !title return .Ok(false)
+    const notes = sameField(response, body, "notes", false) else problem { return .Err(problem) }
+    if !notes return .Ok(false)
+    const status = sameField(response, body, "status", true) else problem { return .Err(problem) }
+    if !status return .Ok(false)
+    const due = fieldOf(body, "due", false) else problem { return .Err(problem) }
+    const answeredDue = fieldOf(response, "due", false) else problem { return .Err(problem) }
+    const above = fieldOf(response, "parent", false) else problem { return .Err(problem) }
+    .Ok(sameDay(due, answeredDue) && above == parent)
+}
+
+fn answerProblem(status u32, what String) String {
+    if status == 404 || status == 410 return i18n.Fill1(tasks.Tr("%s: not found on the server"), what)
+    if status == 409 || status == 412 return i18n.Fill1(tasks.Tr("%s: the item changed on the server"), what)
+    if status == 403 return i18n.Fill1(tasks.Tr("%s: the server does not allow this"), what)
+    const message = tasks.Tr("%s failed with HTTP %u")
+    texts.Replace(texts.Replace(message, "%u", format.U32(status)), "%s", what)
+}
+
+fn askGoogle(account sinty.Variant, method String, url String, body String) Result<services.AccountReply, services.CalendarSyncError> {
+    const mime = if body == "" { "" } else { "application/json" }
+    services.AccountSend(account, method, url, mime, bytes.FromText(body), col.NewVec<services.AccountHeader>())
+}
+
+fn getGoogle(account sinty.Variant, url String) Result<String, String> {
+    const reply = askGoogle(account, "GET", url, "") else problem { return .Err(text.Copy(problem.Message)) }
+    if !reply.Ok() return .Err(answerProblem(reply.Status, "GET"))
+    .Ok(reply.Text())
+}
+
+fn escaped(value String) String { gio.UriEscapeString(value, "", false) }
+
+fn findPending(plan transferPlan, &journal transferJournal, found col.Vec<services.CalendarRemote>) Result<services.CalendarRemote, String> {
+    var matched Option<services.CalendarRemote> = .None
+    var index = 0
+    while index < found.Len() {
+        const remote = col.At(found, index)
+        index += 1
+        if journal.before.Contains(remote.Id()) || remote.Name != plan.name continue
+        if matched.IsSome() {
+            return .Err(tasks.Tr("Several destinations match the interrupted transfer. The local list is kept."))
+        }
+        matched = .Some(remote)
+    }
+    const remote = matched else {
+        return .Err(tasks.Tr("The account has not confirmed the destination yet. Retry once it appears. The local list is kept."))
+    }
+    journal.destination = .Some(remote.Clone())
+    journal.creationPending = false
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    .Ok(remote)
+}
+
+fn stopped() String { tasks.Tr("Operation was cancelled") }
+
+fn transferDestination(
+    account sinty.Variant,
+    plan transferPlan,
+    &journal transferJournal,
+    token concurrent.Cancellation
+) Result<services.CalendarRemote, String> {
+    match knownDestination(journal.destination) {
+        Some(known): {
+            if known.ReadOnly return .Err(tasks.Tr("The destination is unavailable"))
+            return .Ok(known)
+        }
+        None: {}
+    }
+    const found = services.DiscoverCalendars(account) else problem { return .Err(text.Copy(problem.Message)) }
+    if journal.creationPending return findPending(plan, &journal, found)
+    var before = texts.NewList()
+    found.Each(fn(index i32, remote services.CalendarRemote) void capture(&before) {
+        discard index
+        before.Append(remote.Id())
+    })
+    journal.before = before
+    if token.IsRequested() return .Err(stopped())
+    journal.creationPending = true
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    const created = createDestination(account, plan, &journal) else problem { return .Err(problem) }
+    journal.destination = .Some(created.Clone())
+    journal.creationPending = false
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    .Ok(created)
+}
+
+fn refusedCreation(plan transferPlan, &journal transferJournal, message String) Result<services.CalendarRemote, String> {
+    journal.creationPending = false
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    .Err(text.Copy(message))
+}
+
+fn createDestination(account sinty.Variant, plan transferPlan, &journal transferJournal) Result<services.CalendarRemote, String> {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writeMember(&writer, "title", plan.name)
+    writer.EndObject()
+    const reply = askGoogle(account, "POST", plan.base + "users/@me/lists", writer.Text()) else problem {
+        if problem.Offline return .Err(text.Copy(problem.Message))
+        return refusedCreation(plan, &journal, problem.Message)
+    }
+    if !reply.Ok() {
+        const status = reply.Status
+        const message = answerProblem(status, "POST")
+        const refused = status == 403 || status == 404 || status == 410 || status == 409 || status == 412
+        if refused return refusedCreation(plan, &journal, message)
+        return .Err(message)
+    }
+    const id = fieldOf(reply.Text(), "id", true) else problem { return .Err(problem) }
+    const title = fieldOf(reply.Text(), "title", false) else problem { return .Err(problem) }
+    .Ok(services.CalendarRemote {
+        AccountId = text.Copy(plan.account)
+        Kind = "google-tasks"
+        Url = text.Copy(plan.base)
+        RemoteId = id
+        Name = if title != "" { title } else { text.Copy(plan.name) }
+        Color = ""
+        ReadOnly = false
+    })
+}
+
+fn acknowledge(plan transferPlan, &journal transferJournal, uid String, item String) Result<void, String> {
+    const id = fieldOf(item, "id", true) else problem { return .Err(problem) }
+    discard id
+    journal.acknowledged.Set(uid, text.Copy(item))
+    journal.inflight = ""
+    saveJournal(plan.path, journal)
+}
+
+fn acknowledgedId(journal transferJournal, uid String) Result<String, String> {
+    if !journal.acknowledged.Has(uid) return .Err(damaged("id"))
+    const item = mapText(journal.acknowledged, uid, "")
+    fieldOf(item, "id", true)
+}
+
+fn listedTasks(account sinty.Variant, url String) Result<col.Vec<String>, String> {
+    var items = col.NewVec<String>()
+    var token = ""
+    while true {
+        const query = "?showCompleted=true&showHidden=true&maxResults=100" + if token == "" { "" } else { "&pageToken=" + escaped(token) }
+        const page = getGoogle(account, url + query) else problem { return .Err(problem) }
+        const decoded = objectOf(page) else { return .Err(damaged("items")) }
+        var fields = $decoded
+        match sjson.TakeArray(&fields, "items") {
+            Some(found): {
+                var rows = $found
+                while true {
+                    const row = rows.PopFront() else { break }
+                    const written = json.Stringify($row) else { return .Err(damaged("items")) }
+                    items.Push($written)
+                }
+            }
+            None: {}
+        }
+        const next = sjson.TakeText(&fields, "nextPageToken", "")
+        if next == "" || next == token break
+        token = next
+    }
+    .Ok(items)
+}
+
+/// Finds the task whose upload was interrupted among the ones the account has.
+fn reconcile(
+    account sinty.Variant,
+    plan transferPlan,
+    &journal transferJournal,
+    url String,
+    uid String,
+    body String,
+    parent String
+) Result<void, String> {
+    var known = texts.NewList()
+    var at = 0
+    while at < journal.acknowledged.Len() {
+        const id = acknowledgedId(journal, journal.acknowledged.KeyAt(at)) else problem { return .Err(problem) }
+        known.Append($id)
+        at += 1
+    }
+    const items = listedTasks(account, url) else problem { return .Err(problem) }
+    var matched = ""
+    var index = 0
+    while index < items.Len() {
+        const item = col.TextAt(items, index)
+        index += 1
+        const id = fieldOf(item, "id", true) else problem { return .Err(problem) }
+        if known.Contains(id) continue
+        const same = matchesBody(item, body, parent) else problem { return .Err(problem) }
+        if !same continue
+        if matched != "" return .Err(tasks.Tr("Several tasks match the interrupted upload. The local list is kept."))
+        matched = item
+    }
+    if matched == "" {
+        return .Err(tasks.Tr("The account has not confirmed the last upload yet. The local list is kept and no duplicate was sent."))
+    }
+    acknowledge(plan, &journal, uid, matched)
+}
+
+fn uploadTask(
+    account sinty.Variant,
+    plan transferPlan,
+    &journal transferJournal,
+    url String,
+    uid String,
+    body String,
+    parent String,
+    prior String
+) Result<void, String> {
+    if journal.inflight != "" {
+        if journal.inflight != uid return .Err(tasks.Tr("The interrupted task does not match the saved order"))
+        return reconcile(account, plan, &journal, url, uid, body, parent)
+    }
+    const probe = getGoogle(account, url + "?showCompleted=true&showHidden=true&maxResults=1") else problem { return .Err(problem) }
+    discard probe
+    journal.inflight = text.Copy(uid)
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    var query = "?"
+    if parent != "" { query += "parent=" + escaped(parent) + "&" }
+    if prior != "" { query += "previous=" + escaped(prior) }
+    const reply = askGoogle(account, "POST", url + query, body) else problem {
+        if !problem.Offline {
+            journal.inflight = ""
+            saveJournal(plan.path, journal) else failed { return .Err(failed) }
+        }
+        return .Err(text.Copy(problem.Message))
+    }
+    if reply.Status >= 400 && reply.Status < 500 {
+        journal.inflight = ""
+        saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    }
+    if !reply.Ok() return .Err(answerProblem(reply.Status, "Upload task"))
+    acknowledge(plan, &journal, uid, reply.Text())
+}
+
+fn runTransfer(plan transferPlan, $started transferJournal, token concurrent.Cancellation) Result<transferDone, String> {
+    var journal = started
+    const account = services.AccountProfile(plan.account, "tasks") else { return .Err(tasks.Tr("The account is not available")) }
+    const snapshot = tasks.DeserializeStore(journal.snapshot) else problem { return .Err(problem) }
+    const ordered = orderedTasks(snapshot) else problem { return .Err(problem) }
+    const remote = transferDestination(account, plan, &journal, token) else problem { return .Err(problem) }
+    const url = plan.base + "lists/" + escaped(remote.RemoteId) + "/tasks"
+    var previous = col.NewMap<String>()
+    var positions = col.NewMap<String>()
+    var index = 0
+    while index < ordered.Len() {
+        const item = col.At(ordered, index)
+        index += 1
+        if token.IsRequested() return .Err(stopped())
+        var parent = ""
+        if item.ParentUid != "" {
+            const above = acknowledgedId(journal, item.ParentUid) else problem { return .Err(problem) }
+            parent = above
+        }
+        const prior = mapText(previous, parent, "")
+        const body = googleBody(item, snapshot) else problem { return .Err(problem) }
+        if !journal.acknowledged.Has(item.Uid) {
+            uploadTask(account, plan, &journal, url, item.Uid, body, parent, prior) else problem { return .Err(problem) }
+        }
+        const id = acknowledgedId(journal, item.Uid) else problem { return .Err(problem) }
+        const accepted = getGoogle(account, url + "/" + escaped(id)) else problem { return .Err(problem) }
+        const same = matchesBody(accepted, body, parent) else problem { return .Err(problem) }
+        if !same return .Err(tasks.Tr("The destination task differs from the local one. The local list is kept."))
+        const place = fieldOf(accepted, "position", true) else problem { return .Err(problem) }
+        const before = mapText(positions, parent, "")
+        if positions.Has(parent) && text.Compare(before, place) >= 0 {
+            return .Err(tasks.Tr("The destination order differs from the local list. The local list is kept."))
+        }
+        positions.Set(parent, $place)
+        previous.Set(parent, $id)
+    }
+    if token.IsRequested() return .Err(stopped())
+    confirmTransfer(account, remote, journal, ordered) else problem { return .Err(problem) }
+    .Ok(transferDone { remote = remote journal = $journal })
+}
+
+fn confirmTransfer(
+    account sinty.Variant,
+    remote services.CalendarRemote,
+    journal transferJournal,
+    ordered col.Vec<tasks.Todo>
+) Result<void, String> {
+    var failure = ""
+    match services.SyncCollectionNow(account, remote) {
+        Ok(conflicts): { discard conflicts }
+        Err(problem): { failure = text.Copy(problem.Message) }
+    }
+    if failure != "" || services.CollectionPending(remote) != 0 {
+        return .Err(i18n.Fill1(tasks.Tr("Can't save the confirmed destination: %s"), failure))
+    }
+    var index = 0
+    while index < ordered.Len() {
+        const id = acknowledgedId(journal, col.At(ordered, index).Uid) else problem { return .Err(problem) }
+        index += 1
+        const missing = tasks.Tr("A task confirmation is missing from the destination. The local list is kept.")
+        const item = services.CollectionItem(remote, id) else { return .Err(missing) }
+        if item.Href != id || item.State != "clean" return .Err(missing)
+    }
+    .Ok
+}
+
+fn finishTransfer(plan transferPlan, done transferDone) Result<String, String> {
+    var journal = copyJournal(done.journal)
+    const list = listAt(plan.source) else { return .Err(tasks.Tr("The local list changed during the transfer and is kept")) }
+    if sourceSnapshot(list) != journal.snapshot return .Err(tasks.Tr("The local list changed during the transfer and is kept"))
+    discard services.AddAccountCollection(done.remote)
+    const destination = done.remote.ProviderId()
+    var metadata = tasks.NewTransferMetadata()
+    const unread = metadata.Load()
+    if unread != "" return .Err(unread)
+    const snapshot = tasks.DeserializeStore(journal.snapshot) else problem { return .Err(problem) }
+    var index = 0
+    while index < snapshot.Tasks.Len() {
+        var item = col.At(snapshot.Tasks, index)
+        index += 1
+        const id = acknowledgedId(journal, item.Uid) else problem { return .Err(problem) }
+        item.Uid = id
+        item.ListId = text.Copy(destination)
+        metadata.Remember(item)
+    }
+    const unsaved = metadata.Save()
+    if unsaved != "" return .Err(unsaved)
+    journal.retired = true
+    saveJournal(plan.path, journal) else problem { return .Err(problem) }
+    const kept = readStore<tasks.TaskStore>(fn(store tasks.TaskStore) tasks.TaskStore { store.Clone() })
+    editStore<void>(fn(&store tasks.TaskStore) void capture(plan) { retireList(&store, plan.source) })
+    const problem = saveStoreNow()
+    if problem != "" {
+        editStore<void>(fn(&store tasks.TaskStore) void capture(kept) { store = kept.Clone() })
+        return .Err(problem)
+    }
+    .Ok(destination)
+}
+
+fn retireList(&store tasks.TaskStore, id String) void {
+    var trashed = false
+    var at = store.Tasks.Len()
+    while at > 0 {
+        at -= 1
+        const item = col.At(store.Tasks, at)
+        if item.ListId != id continue
+        if item.Trashed() {
+            trashed = true
+            continue
+        }
+        discard store.Tasks.RemoveAt(at)
+    }
+    const place = store.ListIndex(id)
+    if !trashed && place >= 0 { discard store.Lists.RemoveAt(place) }
+}
+
+fn saveStoreNow() String {
+    const file = storagePath()
+    readStore<String>(fn(store tasks.TaskStore) String capture(file) { tasks.SaveStore(file, store) })
+}
+
+fn transferBase(account sinty.Account) String {
+    const base = match account.GetEndpoint("google-tasks") {
+        Some(found): found
+        None: "https://tasks.googleapis.com/tasks/v1/"
+    }
+    if text.EndsWith(base, "/") return base
+    base + "/"
+}
+
+fn lockTransfers() Result<i32, String> {
+    discard gio.MkdirWithParents(transferFolder(), 448)
+    const file = linux.OpenFile(transferFolder() + "/transfer.lock", linux.ReadWriteFlag() | linux.CreateFlag(), 384) else {
+        return .Err(tasks.Tr("Couldn't open the transfer lock"))
+    }
+    const taken = linux.TryLockDescriptor(file) else { false }
+    if taken return .Ok(file)
+    linux.CloseDescriptor(file)
+    .Err(tasks.Tr("Another list transfer is still running"))
+}
+
+fn planTransfer(source String, account String) Result<transferPlan, String> {
+    const refused = tasks.Tr("Choose a signed-in Google task account for this local list")
+    const list = listAt(source) else { return .Err(refused) }
+    const owner = sinty.AccountsManagerDefault().GetAccount(account) else { return .Err(refused) }
+    const api = match owner.GetEndpoint("tasks-api") {
+        Some(name): name
+        None: ""
+    }
+    if list.Online() || !owner.Healthy() || !owner.HasCapability(.Tasks) || api != "google" return .Err(refused)
+    const problem = saveStoreNow()
+    if problem != "" return .Err(problem)
+    .Ok(transferPlan {
+        path = transferFolder() + "/" + gio.ComputeChecksumForString(.Sha256, source) + ".json"
+        account = text.Copy(account)
+        source = text.Copy(source)
+        name = text.Copy(list.Name)
+        base = transferBase(owner)
+    })
+}
+
+/// How moving a list ended.
+struct transferEnd {
+    list String
+    problem String
+}
+
+/// Moves a list kept here to a Google account; done gets the id of the new list, or what went wrong.
+fn transferOnlineList(source String, account String, $done fn(String, String) void) concurrent.CancellationSource {
+    const stop = concurrent.NewCancellationSource()
+    const finished = sinty.NewCallback<transferEnd>(fn(end transferEnd) void capture($done) { done(end.list, end.problem) })
+    const problem = beginTransfer(source, account, stop, finished)
+    if problem != "" {
+        const answer = finished.Clone()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture($problem, $answer) {
+            answer.Call(transferEnd { list = "" problem = text.Copy(problem) })
+            false
+        })
+    }
+    stop
+}
+
+fn beginTransfer(source String, account String, stop concurrent.CancellationSource, finished sinty.Callback<transferEnd>) String {
+    if isTransferring() return tasks.Tr("Another list transfer is still running")
+    const plan = planTransfer(source, account) else problem { return problem }
+    const lock = lockTransfers() else problem { return problem }
+    const list = listAt(source) else {
+        linux.CloseDescriptor(lock)
+        return tasks.Tr("Choose a signed-in Google task account for this local list")
+    }
+    const journal = openJournal(plan, list) else problem {
+        linux.CloseDescriptor(lock)
+        return problem
+    }
+    setTransferring(true)
+    const sent = plan.Clone()
+    const kept = plan.Clone()
+    const answer = finished.Clone()
+    const watched = stop.Token()
+    const queued = sinty.RunCancellable<Result<transferDone, String>>(
+        stop.Token(),
+        fn(token concurrent.Cancellation) Result<transferDone, String> capture($sent, $journal) {
+            runTransfer(sent, copyJournal(journal), token)
+        },
+        fn(result Result<transferDone, String>) void capture($kept, $answer, $watched, lock) {
+            const end = match result {
+                Ok(done): endTransfer(kept, done)
+                Err(problem): transferEnd { list = "" problem = text.Copy(problem) }
+            }
+            setTransferring(false)
+            linux.CloseDescriptor(lock)
+            if end.problem == "" {
+                discard loadOnlineMetadata()
+                rebuildOnline()
+            }
+            if watched.IsRequested() && end.problem != "" return
+            answer.Call(end)
+        }
+    )
+    if queued return ""
+    setTransferring(false)
+    linux.CloseDescriptor(lock)
+    tasks.Tr("Couldn't open the transfer lock")
+}
+
+fn endTransfer(plan transferPlan, done transferDone) transferEnd {
+    match finishTransfer(plan, done) {
+        Ok(list): transferEnd { list = list problem = "" }
+        Err(problem): transferEnd { list = "" problem = problem }
+    }
+}
+
+fn copyJournal(journal transferJournal) transferJournal {
+    var before = texts.NewList()
+    var index = 0
+    while index < journal.before.Len() {
+        before.Append(journal.before.At(index))
+        index += 1
+    }
+    transferJournal {
+        account = text.Copy(journal.account)
+        source = text.Copy(journal.source)
+        snapshot = text.Copy(journal.snapshot)
+        acknowledged = copyTexts(journal.acknowledged)
+        inflight = text.Copy(journal.inflight)
+        creationPending = journal.creationPending
+        before = before
+        destination = knownDestination(journal.destination)
+        retired = journal.retired
+    }
+}

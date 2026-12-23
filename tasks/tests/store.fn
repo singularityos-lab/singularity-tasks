@@ -1,0 +1,391 @@
+package tasks
+
+import sinty.collections as col
+import sit.gio
+import std.fs
+import std.text
+import texts
+
+fn at(year i32, month i32, day i32) Moment { LocalMoment(year, month, day, 0, 0) }
+
+fn utc(year i32, month i32, day i32, hour i32, minute i32) Moment {
+    const time = UtcMoment(year, month, day, hour, minute, 0) else { return UnixMoment(0) }
+    time
+}
+
+fn titles(items col.Vec<Todo>) String {
+    var names = texts.NewList()
+    items.Each(fn(index i32, item Todo) void capture(&names) {
+        discard index
+        names.Append(text.Copy(item.Title))
+    })
+    texts.Join(names, ",")
+}
+
+fn held(store TaskStore, key u64) Todo {
+    const item = store.Task(key) else {
+        fail("the task is not in the store")
+        return NewTask()
+    }
+    item
+}
+
+fn given(store TaskStore, uid String) Todo {
+    const item = store.Find(uid) else {
+        fail("no task has the uid")
+        return NewTask()
+    }
+    item
+}
+
+fn sameTime(left Option<Moment>, right Moment) bool { SameMoment(left, .Some(right)) }
+
+fn setDue(&store TaskStore, key u64, due Moment, timed bool) void {
+    discard store.Edit(key, fn(&item Todo) void capture(due, timed) {
+        item.Due = .Some(due)
+        item.DueHasTime = timed
+    })
+}
+
+fn scratchPath(name String) String { gio.GetTmpDir() + "/tasks-" + gio.UuidStringRandom() + "-" + name }
+
+test "a parent counts and follows its subtasks" {
+    var s = NewTaskStore()
+    const list = s.AddList("Home")
+    const parent = s.AddTask(list.Id, "Move house", "")
+    const a = s.AddTask(list.Id, "Pack", parent.Uid)
+    const b = s.AddTask(list.Id, "Book van", parent.Uid)
+    const a1 = s.AddTask(list.Id, "Books", a.Uid)
+    const a2 = s.AddTask(list.Id, "Kitchen", a.Uid)
+    var progress = s.Progress(parent)
+    expect(progress.Done == 0 && progress.Total == 4)
+    const now = NowUtc()
+    discard s.SetCompleted(a1.Key, true, now)
+    progress = s.Progress(parent)
+    expect(progress.Done == 1 && progress.Total == 4)
+    progress = s.Progress(a)
+    expect(progress.Done == 1 && progress.Total == 2)
+    discard s.SetCompleted(a.Key, true, now)
+    expect(held(s, a2.Key).Completed && held(s, a2.Key).CompletedAt.IsSome())
+    progress = s.Progress(parent)
+    expect(progress.Done == 3 && progress.Total == 4)
+    discard s.SetCompleted(a2.Key, false, now)
+    expect(!held(s, a.Key).Completed && !held(s, a2.Key).Completed && held(s, a1.Key).Completed)
+    discard s.SetCompleted(parent.Key, true, now)
+    expect(held(s, b.Key).Completed && held(s, a.Key).Completed && held(s, a2.Key).Completed)
+    discard s.SetCompleted(a1.Key, false, now)
+    expect(!held(s, a.Key).Completed && !held(s, parent.Key).Completed && held(s, b.Key).Completed)
+    expect(s.Depth(a1) == 2 && s.Depth(parent) == 0)
+    expect(s.HasChildren(a) && !s.HasChildren(b))
+    s.Trash(b.Key, now)
+    expect(s.Progress(parent).Total == 3)
+}
+
+test "tasks move inside a list, under each other and to other lists" {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Work").Id)
+    const other = text.Copy(s.AddList("Other").Id)
+    const a = s.AddTask(l, "A", "")
+    const b = s.AddTask(l, "B", "")
+    const c = s.AddTask(l, "C", "")
+    const d = s.AddTask(l, "D", "")
+    expect(titles(s.Children(l, "", false)) == "A,B,C,D")
+    expect(s.MoveNextTo(d.Key, held(s, a.Key), false))
+    expect(titles(s.Children(l, "", false)) == "D,A,B,C")
+    expect(s.MoveNextTo(d.Key, held(s, b.Key), true))
+    expect(titles(s.Children(l, "", false)) == "A,B,D,C")
+    expect(s.Move(c.Key, l, "", 0))
+    expect(titles(s.Children(l, "", false)) == "C,A,B,D")
+    expect(s.Move(b.Key, l, a.Uid, 2147483647))
+    expect(titles(s.Children(l, "", false)) == "C,A,D")
+    expect(titles(s.Children(l, a.Uid, false)) == "B")
+    const b1 = s.AddTask(l, "B1", b.Uid)
+    expect(!s.Move(a.Key, l, b1.Uid, 0))
+    expect(!s.Move(a.Key, l, a.Uid, 0))
+    expect(!s.MoveNextTo(a.Key, held(s, b1.Key), true))
+    expect(titles(s.InOrder(l)) == "C,A,B,B1,D")
+    expect(s.MoveNextTo(b1.Key, held(s, c.Key), false))
+    expect(held(s, b1.Key).ParentUid == "" && titles(s.Children(l, "", false)) == "B1,C,A,D")
+    expect(s.Move(b1.Key, l, b.Uid, 0))
+    expect(s.MoveToList(a.Key, other))
+    expect(held(s, a.Key).ListId == other && held(s, b.Key).ListId == other && held(s, b1.Key).ListId == other)
+    expect(held(s, b.Key).ParentUid == a.Uid)
+    expect(titles(s.Children(l, "", false)) == "C,D")
+    expect(titles(s.InOrder(other)) == "A,B,B1")
+    expect(!s.MoveToList(a.Key, other))
+    expect(!s.MoveToList(a.Key, "missing"))
+    const left = s.Children(l, "", false)
+    expect(col.At(left, 0).Position >= 0 && col.At(left, 1).Position > col.At(left, 0).Position)
+}
+
+test "the smart lists follow the due dates" {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Inbox").Id)
+    const now = LocalMoment(2026, 9, 26, 15, 0)
+    const made1 = s.AddTask(l, "Overdue", "").Key
+    setDue(&s, made1, at(2026, 9, 20), false)
+    const made2 = s.AddTask(l, "Today late", "").Key
+    setDue(&s, made2, LocalMoment(2026, 9, 26, 23, 30), true)
+    const plain = s.AddTask(l, "Today", "").Key
+    setDue(&s, plain, at(2026, 9, 26), false)
+    discard s.Edit(plain, fn(&item Todo) void { item.Priority = .High })
+    const made3 = s.AddTask(l, "Tomorrow", "").Key
+    setDue(&s, made3, at(2026, 9, 27), false)
+    const later = s.AddTask(l, "Later", "").Key
+    setDue(&s, later, LocalMoment(2026, 10, 3, 8, 0), true)
+    const done = s.AddTask(l, "Done", "").Key
+    setDue(&s, done, at(2026, 9, 25), false)
+    discard s.SetCompleted(done, true, now)
+    const undated = s.AddTask(l, "Undated", "")
+    const gone = s.AddTask(l, "Gone", "").Key
+    setDue(&s, gone, at(2026, 9, 26), false)
+    s.Trash(gone, now)
+    const made4 = s.AddTask(l, "Sub", undated.Uid).Key
+    setDue(&s, made4, LocalMoment(2026, 9, 26, 9, 0), true)
+    expect(titles(s.Today(now)) == "Overdue,Today,Sub,Today late")
+    expect(titles(s.Upcoming(now)) == "Tomorrow,Later")
+    const afterMidnight = LocalMoment(2026, 9, 27, 0, 5)
+    expect(titles(s.Upcoming(afterMidnight)) == "Later")
+    expect(s.Today(afterMidnight).Len() == 5)
+    expect(LocalMoment(2026, 9, 26, 23, 59).DateKey() == 20260926)
+    expect(FormatDay(at(2026, 9, 27), now) == "Tomorrow")
+    expect(FormatDay(LocalMoment(2026, 9, 25, 10, 0), now) == "Yesterday")
+    expect(FormatDay(LocalMoment(2026, 9, 26, 22, 0), now) == "Today")
+    expect(FormatDay(at(2027, 1, 5), now) == "5 Jan 2027")
+    expect(FormatDue(held(s, later), now) == "3 Oct, 08:00")
+}
+
+test "tasks are found, trashed and restored" {
+    var s = NewTaskStore()
+    const list = s.AddList("Shopping")
+    const l = text.Copy(list.Id)
+    const milk = s.AddTask(l, "Buy milk", "")
+    discard s.Edit(milk.Key, fn(&item Todo) void { item.Tags.Push("groceries") })
+    const bread = s.AddTask(l, "Bread", "")
+    discard s.Edit(bread.Key, fn(&item Todo) void { item.Notes = "From the bakery on Main Street" })
+    const crumbs = s.AddTask(l, "Crumbs", bread.Uid)
+    expect(titles(s.Search("milk")) == "Buy milk")
+    expect(titles(s.Search("BAKERY")) == "Bread")
+    expect(titles(s.Search("#groceries")) == "Buy milk")
+    expect(s.Search("#grocer").Len() == 0)
+    expect(s.Search("grocer").Len() == 1)
+    expect(s.Search("buy bakery").Len() == 0)
+    const now = NowUtc()
+    s.Trash(bread.Key, now)
+    expect(held(s, bread.Key).Trashed() && held(s, crumbs.Key).Trashed())
+    expect(s.Search("bakery").Len() == 0)
+    expect(titles(s.TrashedRoots()) == "Bread")
+    expect(s.CountTrashed() == 2)
+    s.Restore(bread.Key)
+    expect(!held(s, bread.Key).Trashed() && !held(s, crumbs.Key).Trashed())
+    expect(held(s, crumbs.Key).ParentUid == bread.Uid)
+    s.Trash(crumbs.Key, now)
+    s.Trash(bread.Key, now.AddSeconds(5))
+    s.Restore(crumbs.Key)
+    expect(!held(s, crumbs.Key).Trashed() && held(s, crumbs.Key).ParentUid == "" && held(s, bread.Key).Trashed())
+    s.RemoveList(l, now)
+    expect(s.Lists.Len() == 0 && held(s, milk.Key).Trashed())
+    s.Restore(milk.Key)
+    expect(s.Lists.Len() == 1 && held(s, milk.Key).ListId == col.At(s.Lists, 0).Id && !held(s, milk.Key).Trashed())
+    s.Purge(bread.Key)
+    expect(s.Find(bread.Uid).IsNone())
+    s.Trash(milk.Key, now)
+    s.EmptyTrash()
+    expect(s.Find(milk.Uid).IsNone() && s.CountTrashed() == 0)
+}
+
+test "reminders come once, for tasks that still wait" {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("R").Id)
+    const call = s.AddTask(l, "Call", "").Key
+    setDue(&s, call, LocalMoment(2026, 9, 26, 10, 0), true)
+    discard s.Edit(call, fn(&item Todo) void { item.ReminderMinutes = 15 })
+    expect(sameTime(held(s, call).ReminderTime(), LocalMoment(2026, 9, 26, 9, 45)))
+    const rent = s.AddTask(l, "Pay rent", "").Key
+    setDue(&s, rent, at(2026, 9, 28), false)
+    discard s.Edit(rent, fn(&item Todo) void { item.ReminderMinutes = 0 })
+    expect(sameTime(held(s, rent).ReminderTime(), LocalMoment(2026, 9, 28, 9, 0)))
+    const absolute = s.AddTask(l, "Absolute", "").Key
+    discard s.Edit(absolute, fn(&item Todo) void { item.ReminderAt = .Some(LocalMoment(2026, 9, 26, 9, 50)) })
+    expect(s.DueReminders(LocalMoment(2026, 9, 26, 9, 40)).Len() == 0)
+    expect(sameTime(s.NextReminder(LocalMoment(2026, 9, 26, 9, 40)), LocalMoment(2026, 9, 26, 9, 45)))
+    const waiting = s.DueReminders(LocalMoment(2026, 9, 26, 9, 55))
+    expect(titles(waiting) == "Call,Absolute")
+    var index = 0
+    while index < waiting.Len() {
+        discard s.Edit(col.At(waiting, index).Key, fn(&item Todo) void {
+            const time = item.ReminderTime() else { return }
+            item.Reminded = time.Unix()
+        })
+        index += 1
+    }
+    expect(s.DueReminders(LocalMoment(2026, 9, 26, 9, 56)).Len() == 0)
+    discard s.Edit(call, fn(&item Todo) void { item.ReminderMinutes = 5 })
+    expect(titles(s.DueReminders(LocalMoment(2026, 9, 26, 9, 56))) == "Call")
+    expect(s.DueReminders(LocalMoment(2026, 9, 29, 12, 0)).Len() == 0)
+    discard s.SetCompleted(rent, true, NowUtc())
+    expect(s.DueReminders(LocalMoment(2026, 9, 28, 9, 1)).Len() == 0)
+}
+
+fn storedSample() TaskStore {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Casa \"quoted\"").Id)
+    discard s.AddList("Empty")
+    const parent = s.AddTask(l, "Parent ✓", "")
+    setDue(&s, parent.Key, at(2026, 12, 24), false)
+    discard s.Edit(parent.Key, fn(&item Todo) void {
+        item.Notes = "line 1\nline 2"
+        item.Priority = .Medium
+        item.Tags.Push("x")
+        item.Tags.Push("y z")
+        item.Rrule = "FREQ=YEARLY"
+        item.Extra.Push("X-FOO;BAR=1:baz")
+        item.Expanded = false
+        item.ReminderMinutes = 60
+    })
+    const child = s.AddTask(l, "Child", parent.Uid).Key
+    setDue(&s, child, LocalMoment(2026, 12, 23, 18, 45), true)
+    discard s.SetCompleted(child, true, LocalMoment(2026, 9, 26, 12, 0))
+    discard s.Edit(child, fn(&item Todo) void {
+        item.ReminderAt = .Some(LocalMoment(2026, 12, 23, 18, 0))
+        item.Reminded = 1234
+    })
+    s.Trash(child, LocalMoment(2026, 9, 27, 8, 0))
+    s
+}
+
+test "a store reads back what it wrote" {
+    const s = storedSample()
+    const written = SerializeStore(s)
+    const back = DeserializeStore(written) else problem {
+        fail(problem)
+        return
+    }
+    expect(back.Lists.Len() == 2 && col.At(back.Lists, 0).Name == "Casa \"quoted\"")
+    expect(col.At(back.Lists, 1).Id == col.At(s.Lists, 1).Id)
+    const p = col.At(s.Tasks, 0)
+    const c = col.At(s.Tasks, 1)
+    const bp = given(back, p.Uid)
+    const bc = given(back, c.Uid)
+    expect(bp.Title == "Parent ✓" && bp.Notes == "line 1\nline 2" && bp.ListId == p.ListId)
+    expect(SameMoment(bp.Due, p.Due) && !bp.DueHasTime)
+    expect(bp.Priority == .Medium && bp.Tags.Len() == 2 && col.TextAt(bp.Tags, 1) == "y z")
+    expect(bp.Rrule == "FREQ=YEARLY" && bp.Extra.Len() == 1 && col.TextAt(bp.Extra, 0) == "X-FOO;BAR=1:baz")
+    expect(!bp.Expanded && bp.ReminderMinutes == 60 && !bp.Completed)
+    expect(bc.ParentUid == p.Uid && SameMoment(bc.Due, c.Due) && bc.DueHasTime)
+    expect(bc.Completed && SameMoment(bc.CompletedAt, c.CompletedAt))
+    expect(SameMoment(bc.TrashedAt, c.TrashedAt) && SameMoment(bc.ReminderAt, c.ReminderAt) && bc.Reminded == 1234)
+    expect(bc.Created.Unix() == c.Created.Unix() && bc.Position == c.Position)
+    expect(SerializeStore(back) == written)
+}
+
+test "a task file is private, and set aside when it is unreadable" {
+    const s = storedSample()
+    const written = SerializeStore(s)
+    const folder = scratchPath("store")
+    const path = folder + "/tasks.json"
+    expect(SaveStore(path, s) == "")
+    const read = LoadStore(path) else problem {
+        fail(problem)
+        return
+    }
+    const loaded = read else {
+        fail("the file is missing")
+        return
+    }
+    expect(loaded.Tasks.Len() == 2 && loaded.Lists.Len() == 2)
+    expect(SaveStore(path, loaded) == "")
+    expect(readWhole(path) == written)
+    const status = gio.Stat(path) else {
+        fail("the file has no status")
+        return
+    }
+    expect(status.Mode % 512 == 384)
+    expect(writeWhole(path, "{ broken", 0, 384) == "")
+    match LoadStore(path) {
+        Ok(_): fail("a broken file was read")
+        Err(problem): {
+            expect(text.StartsWith(problem, "Saved tasks were unreadable and moved to tasks.json.broken-"))
+        }
+    }
+    expect(!gio.FileTest(path, gio.FileTestExists()))
+    match LoadStore(path) {
+        Ok(missing): expect(missing.IsNone())
+        Err(problem): fail(problem)
+    }
+    discard fs.RemoveTree(folder, 1000, 10)
+}
+
+test "a repeating task leaves the next one behind" {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Home").Id)
+    const first = s.AddTask(l, "First", "").Key
+    const water = s.AddTask(l, "Water plants", "")
+    const last = s.AddTask(l, "Last", "").Key
+    setDue(&s, water.Key, LocalMoment(2026, 9, 30, 18, 0), true)
+    discard s.Edit(water.Key, fn(&item Todo) void {
+        item.Rrule = "FREQ=WEEKLY;BYDAY=MO,WE;COUNT=2"
+        item.Tags.Push("garden")
+        item.Priority = .High
+        item.ReminderMinutes = 15
+        item.Notes = "Use rain water"
+    })
+    const sub = s.AddTask(l, "Balcony", water.Uid).Key
+    discard s.SetCompleted(sub, true, NowUtc())
+    const next = s.SetCompleted(water.Key, true, NowUtc()) else {
+        fail("the task did not repeat")
+        return
+    }
+    const finishedTask = held(s, water.Key)
+    expect(finishedTask.Completed && finishedTask.Rrule == "")
+    expect(next.Title == "Water plants" && !next.Completed && next.Uid != water.Uid)
+    expect(sameTime(next.Due, LocalMoment(2026, 10, 5, 18, 0)) && next.DueHasTime)
+    expect(next.Rrule == "FREQ=WEEKLY;BYDAY=MO,WE;COUNT=1")
+    expect(next.Tags.Len() == 1 && next.Priority == .High && next.ReminderMinutes == 15 && next.Notes == "Use rain water")
+    expect(titles(s.Children(l, "", false)) == "First,Water plants,Water plants,Last")
+    expect(col.At(s.Children(l, "", false), 2).Key == next.Key)
+    const subs = s.Children(l, next.Uid, false)
+    expect(titles(subs) == "Balcony" && !col.At(subs, 0).Completed)
+    expect(s.SetCompleted(next.Key, true, NowUtc()).IsNone() && held(s, next.Key).Rrule == "")
+    const plain = s.AddTask(l, "Once", "").Key
+    setDue(&s, plain, at(2026, 9, 30), false)
+    expect(s.SetCompleted(plain, true, NowUtc()).IsNone())
+    const undated = s.AddTask(l, "No date", "").Key
+    discard s.Edit(undated, fn(&item Todo) void { item.Rrule = "FREQ=DAILY" })
+    expect(s.SetCompleted(undated, true, NowUtc()).IsNone() && held(s, undated).Rrule == "FREQ=DAILY")
+    expect(held(s, first).Position < held(s, water.Key).Position && held(s, last).Position > held(s, next.Key).Position)
+}
+
+test "what an account cannot keep comes back" {
+    const path = scratchPath("transfer.json")
+    var metadata = NewTransferMetadata()
+    metadata.path = text.Copy(path)
+    var original = NewTaskWith("transferred-task")
+    original.ListId = "remote-list"
+    original.Rrule = "FREQ=WEEKLY;BYDAY=MO"
+    original.ReminderMinutes = 30
+    original.Tags.Push("Work")
+    original.Priority = .High
+    original.Position = 7
+    original.Due = .Some(LocalMoment(2026, 10, 1, 17, 30))
+    original.DueHasTime = true
+    metadata.Remember(original)
+    expect(metadata.Save() == "")
+    var reopened = NewTransferMetadata()
+    reopened.path = text.Copy(path)
+    expect(reopened.Load() == "")
+    var item = NewTaskWith(original.Uid)
+    item.ListId = text.Copy(original.ListId)
+    item.Due = .Some(at(2026, 10, 1))
+    expect(reopened.Restore(&item))
+    expect(item.Rrule == original.Rrule && item.ReminderMinutes == 30)
+    expect(item.TagsText() == "Work" && item.Priority == .High && item.Position == 7)
+    expect(item.DueHasTime && SameMoment(item.Due, original.Due))
+    item.Due = .Some(at(2026, 10, 2))
+    item.DueHasTime = false
+    expect(reopened.Restore(&item))
+    expect(!item.DueHasTime && sameTime(item.Due, at(2026, 10, 2)))
+    var stranger = NewTaskWith("another-task")
+    expect(!reopened.Restore(&stranger))
+    discard gio.Remove(path)
+}

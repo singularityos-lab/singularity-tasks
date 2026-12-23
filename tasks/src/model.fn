@@ -1,0 +1,944 @@
+package tasks
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio
+import std.text
+import texts
+
+/// How much a task matters.
+enum Priority {
+    None
+    Low
+    Medium
+    High
+}
+
+/// Returns the number a priority is stored as.
+fn PriorityValue(priority Priority) i32 {
+    match priority {
+        None: 0
+        Low: 1
+        Medium: 2
+        High: 3
+    }
+}
+
+/// Returns the priority of a number, clamped.
+fn PriorityOf(value i64) Priority {
+    if value <= 0 return .None
+    if value == 1 return .Low
+    if value == 2 return .Medium
+    .High
+}
+
+/// Names a priority for people.
+fn PriorityLabel(priority Priority) String {
+    match priority {
+        None: Tr("None")
+        Low: Tr("Low")
+        Medium: Tr("Medium")
+        High: Tr("High")
+    }
+}
+
+fn sameFold(left String, right String) bool {
+    text.Equal(gio.Utf8Casefold(left), gio.Utf8Casefold(right))
+}
+
+/// A list of tasks, kept here or in an online account.
+struct TaskList implements col.Cloner<TaskList> {
+    Id String
+    Name String
+    AccountId String
+    AccountName String
+    IconName String
+    Status String
+    ReadOnly bool
+    Offline bool
+    Attention bool
+
+    fn Clone(self) TaskList {
+        TaskList {
+            Id = text.Copy(self.Id)
+            Name = text.Copy(self.Name)
+            AccountId = text.Copy(self.AccountId)
+            AccountName = text.Copy(self.AccountName)
+            IconName = text.Copy(self.IconName)
+            Status = text.Copy(self.Status)
+            ReadOnly = self.ReadOnly
+            Offline = self.Offline
+            Attention = self.Attention
+        }
+    }
+
+    /// Tells whether an online account keeps the list.
+    fn Online(self) bool { self.AccountId != "" }
+
+    /// Names the list, with its account when it is online.
+    fn Label(self) String {
+        if self.Online() return i18n.Fill2(Tr("%s (%s)"), self.Name, self.AccountName)
+        text.Copy(self.Name)
+    }
+}
+
+/// Creates a list kept on this computer.
+fn NewTaskList(id String, name String) TaskList {
+    TaskList {
+        Id = text.Copy(id)
+        Name = text.Copy(name)
+        AccountId = ""
+        AccountName = ""
+        IconName = "view-list-symbolic"
+        Status = ""
+        ReadOnly = false
+        Offline = false
+        Attention = false
+    }
+}
+
+struct taskKeys {
+    last u64
+}
+
+@threadlocal
+var lastTaskKey taskKeys = taskKeys { last = 0 }
+
+fn newTaskKey() u64 {
+    lastTaskKey.Edit(fn(&keys taskKeys) u64 {
+        keys.last += 1
+        keys.last
+    })
+}
+
+fn allDayReminderHour() i32 { 9 }
+
+/// A task. Key tells tasks apart while the app runs; Uid is what files and accounts keep.
+struct Todo implements col.Cloner<Todo> {
+    Key u64
+    Uid String
+    ListId String
+    ParentUid String
+    Title String
+    Notes String
+    Due Option<Moment>
+    DueHasTime bool
+    Priority Priority
+    Tags col.Vec<String>
+    Completed bool
+    CompletedAt Option<Moment>
+    Created Moment
+    Modified Moment
+    Position i32
+    TrashedAt Option<Moment>
+    ReminderMinutes i32
+    ReminderAt Option<Moment>
+    Reminded i64
+    Rrule String
+    FocusSeconds i64
+    Extra col.Vec<String>
+    Expanded bool
+
+    fn Clone(self) Todo {
+        Todo {
+            Key = self.Key
+            Uid = text.Copy(self.Uid)
+            ListId = text.Copy(self.ListId)
+            ParentUid = text.Copy(self.ParentUid)
+            Title = text.Copy(self.Title)
+            Notes = text.Copy(self.Notes)
+            Due = self.Due
+            DueHasTime = self.DueHasTime
+            Priority = self.Priority
+            Tags = col.CloneTexts(self.Tags)
+            Completed = self.Completed
+            CompletedAt = self.CompletedAt
+            Created = self.Created
+            Modified = self.Modified
+            Position = self.Position
+            TrashedAt = self.TrashedAt
+            ReminderMinutes = self.ReminderMinutes
+            ReminderAt = self.ReminderAt
+            Reminded = self.Reminded
+            Rrule = text.Copy(self.Rrule)
+            FocusSeconds = self.FocusSeconds
+            Extra = col.CloneTexts(self.Extra)
+            Expanded = self.Expanded
+        }
+    }
+
+    /// Tells whether the task is in the trash.
+    fn Trashed(self) bool { self.TrashedAt.IsSome() }
+
+    /// Returns when to remind about the task.
+    fn ReminderTime(self) Option<Moment> {
+        if self.ReminderAt.IsSome() return self.ReminderAt
+        if self.ReminderMinutes < 0 return .None
+        const due = self.Due else { return .None }
+        var base = due
+        if !self.DueHasTime {
+            const day = due.Local().GetYmd()
+            base = LocalMoment(day.Year, day.Month, day.Day, allDayReminderHour(), 0)
+        }
+        .Some(base.AddSeconds(0 - i64.From(self.ReminderMinutes) * 60))
+    }
+
+    /// Tells whether the task has a tag, ignoring case.
+    fn HasTag(self, tag String) bool {
+        var found = false
+        self.Tags.Each(fn(index i32, held String) void capture(&found, tag) {
+            discard index
+            if sameFold(held, tag) { found = true }
+        })
+        found
+    }
+
+    /// Tells whether every word of a query is in the title, the notes or a tag.
+    fn Matches(self, query String) bool {
+        const words = texts.Split(gio.Utf8Casefold(texts.Trim(query)), 32)
+        var index = 0
+        while index < words.Len() {
+            const word = words.At(index)
+            index += 1
+            if word != "" && !self.matchesWord(word) return false
+        }
+        true
+    }
+
+    fn matchesWord(self, word String) bool {
+        if text.StartsWith(word, "#") && text.ByteLen(word) > 1 {
+            return self.HasTag(texts.Slice(word, 1, text.ByteLen(word)))
+        }
+        if text.Contains(gio.Utf8Casefold(self.Title), word) || text.Contains(gio.Utf8Casefold(self.Notes), word) return true
+        var found = false
+        self.Tags.Each(fn(index i32, held String) void capture(&found, word) {
+            discard index
+            if text.Contains(gio.Utf8Casefold(held), word) { found = true }
+        })
+        found
+    }
+
+    /// Reads tags separated by commas.
+    fn SetTagsFromText(&self, value String) void {
+        self.Tags = col.NewVec<String>()
+        const parts = texts.Split(value, 44)
+        var index = 0
+        while index < parts.Len() {
+            var tag = texts.Trim(parts.At(index))
+            index += 1
+            if text.StartsWith(tag, "#") { tag = texts.Trim(texts.Slice(tag, 1, text.ByteLen(tag))) }
+            if tag != "" && !self.HasTag(tag) { self.Tags.Push($tag) }
+        }
+    }
+
+    /// Writes the tags separated by commas.
+    fn TagsText(self) String { joinTexts(self.Tags, ", ") }
+}
+
+fn joinTexts(values col.Vec<String>, separator String) String {
+    var parts = texts.NewList()
+    values.Each(fn(index i32, value String) void capture(&parts) {
+        discard index
+        parts.Append(text.Copy(value))
+    })
+    texts.Join(parts, separator)
+}
+
+/// Creates an empty task with a given uid.
+fn NewTaskWith(uid String) Todo {
+    const now = NowUtc()
+    Todo {
+        Key = newTaskKey()
+        Uid = text.Copy(uid)
+        ListId = ""
+        ParentUid = ""
+        Title = ""
+        Notes = ""
+        Due = .None
+        DueHasTime = false
+        Priority = .None
+        Tags = col.NewVec<String>()
+        Completed = false
+        CompletedAt = .None
+        Created = now
+        Modified = now
+        Position = 0
+        TrashedAt = .None
+        ReminderMinutes = -1
+        ReminderAt = .None
+        Reminded = 0
+        Rrule = ""
+        FocusSeconds = 0
+        Extra = col.NewVec<String>()
+        Expanded = true
+    }
+}
+
+/// Creates an empty task with a new uid.
+fn NewTask() Todo { NewTaskWith(gio.UuidStringRandom()) }
+
+/// How many of the steps of a task are done.
+struct Progress {
+    Done i32
+    Total i32
+}
+
+fn applyCompleted(&item Todo, done bool, now Moment) void {
+    if item.Completed == done return
+    item.Completed = done
+    item.CompletedAt = if done { Option<Moment>.Some(now) } else { Option<Moment>.None }
+    item.Modified = now
+}
+
+fn byDue(left Todo, right Todo) i32 {
+    const first = left.Due else { return 0 }
+    const second = right.Due else { return 0 }
+    const order = first.Compare(second)
+    if order != 0 return order
+    if left.Priority != right.Priority return PriorityValue(right.Priority) - PriorityValue(left.Priority)
+    left.Position - right.Position
+}
+
+/// The lists and tasks the app holds.
+struct TaskStore implements col.Cloner<TaskStore> {
+    Lists col.Vec<TaskList>
+    Tasks col.Vec<Todo>
+
+    fn Clone(self) TaskStore { TaskStore { Lists = col.CloneVec(self.Lists) Tasks = col.CloneVec(self.Tasks) } }
+
+    /// Returns a list.
+    fn List(self, id String) Option<TaskList> {
+        const index = self.ListIndex(id)
+        if index < 0 return .None
+        .Some(col.At(self.Lists, index))
+    }
+
+    /// Returns where a list is, or -1.
+    fn ListIndex(self, id String) i32 {
+        var found = -1
+        self.Lists.Each(fn(index i32, list TaskList) void capture(&found, id) {
+            if found < 0 && text.Equal(list.Id, id) { found = index }
+        })
+        found
+    }
+
+    /// Tells whether an online account keeps a task.
+    fn IsOnline(self, item Todo) bool {
+        const list = self.List(item.ListId) else { return false }
+        list.Online()
+    }
+
+    /// Tells whether a task cannot be changed.
+    fn IsReadOnly(self, item Todo) bool {
+        const list = self.List(item.ListId) else { return false }
+        list.ReadOnly
+    }
+
+    /// Returns the list on this computer with a name, ignoring case.
+    fn ListByName(self, name String) Option<TaskList> {
+        var found = -1
+        self.Lists.Each(fn(index i32, list TaskList) void capture(&found, name) {
+            if found < 0 && !list.Online() && sameFold(list.Name, name) { found = index }
+        })
+        if found < 0 return .None
+        .Some(col.At(self.Lists, found))
+    }
+
+    /// Adds a list on this computer and returns it.
+    fn AddList(&self, name String) TaskList {
+        const trimmed = texts.Trim(name)
+        const list = NewTaskList(gio.UuidStringRandom(), if trimmed != "" { trimmed } else { Tr("Tasks") })
+        self.Lists.Push(list.Clone())
+        list
+    }
+
+    /// Returns the list new tasks go to, adding one when none can take them.
+    fn EnsureList(&self) TaskList {
+        var local = -1
+        var writable = -1
+        self.Lists.Each(fn(index i32, list TaskList) void capture(&local, &writable) {
+            if local < 0 && !list.Online() { local = index }
+            if writable < 0 && !list.ReadOnly { writable = index }
+        })
+        if local >= 0 return col.At(self.Lists, local)
+        if writable >= 0 return col.At(self.Lists, writable)
+        self.AddList(Tr("Tasks"))
+    }
+
+    /// Gives a list another name.
+    fn RenameList(&self, id String, name String) void {
+        const index = self.ListIndex(id)
+        if index < 0 return
+        self.Lists.Edit(index, fn(&list TaskList) void capture(name) { list.Name = text.Copy(name) })
+    }
+
+    /// Removes a list and moves its tasks to the trash.
+    fn RemoveList(&self, id String, now Moment) void {
+        var index = 0
+        while index < self.Tasks.Len() {
+            self.Tasks.Edit(index, fn(&item Todo) void capture(id, now) {
+                if text.Equal(item.ListId, id) && !item.Trashed() { item.TrashedAt = .Some(now) }
+            })
+            index += 1
+        }
+        const at = self.ListIndex(id)
+        if at >= 0 { discard self.Lists.RemoveAt(at) }
+    }
+
+    /// Returns where the task with a uid is, or -1.
+    fn IndexOfUid(self, uid String) i32 {
+        var found = -1
+        self.Tasks.Each(fn(index i32, item Todo) void capture(&found, uid) {
+            if found < 0 && text.Equal(item.Uid, uid) { found = index }
+        })
+        found
+    }
+
+    /// Returns where a task is, or -1.
+    fn IndexOf(self, key u64) i32 {
+        var found = -1
+        self.Tasks.Each(fn(index i32, item Todo) void capture(&found, key) {
+            if found < 0 && item.Key == key { found = index }
+        })
+        found
+    }
+
+    /// Returns the task with a uid.
+    fn Find(self, uid String) Option<Todo> {
+        const index = self.IndexOfUid(uid)
+        if index < 0 return .None
+        .Some(col.At(self.Tasks, index))
+    }
+
+    /// Returns a task as it is now.
+    fn Task(self, key u64) Option<Todo> {
+        const index = self.IndexOf(key)
+        if index < 0 return .None
+        .Some(col.At(self.Tasks, index))
+    }
+
+    /// Changes a task in place and tells whether it is held.
+    fn Edit(&self, key u64, change fn(&Todo) void) bool {
+        const index = self.IndexOf(key)
+        if index < 0 return false
+        self.Tasks.Edit(index, change)
+        true
+    }
+
+    /// Returns the task a task is a step of.
+    fn ParentOf(self, item Todo) Option<Todo> {
+        if item.ParentUid == "" return .None
+        self.Find(item.ParentUid)
+    }
+
+    /// Counts how many tasks a task is under.
+    fn Depth(self, item Todo) i32 {
+        var depth = 0
+        var parent = self.ParentOf(item)
+        while depth < 64 {
+            const taken = replace parent with .None
+            const held = taken else { break }
+            depth += 1
+            parent = self.ParentOf(held)
+        }
+        depth
+    }
+
+    fn childKeys(self, listId String, parentUid String, includeTrashed bool) col.Vec<placed> {
+        var result = col.NewVec<placed>()
+        self.Tasks.Each(fn(index i32, item Todo) void capture(&result, listId, parentUid, includeTrashed) {
+            if !text.Equal(item.ListId, listId) || !text.Equal(item.ParentUid, parentUid) return
+            if item.Trashed() && !includeTrashed return
+            result.Push(placed { key = item.Key at = index position = item.Position })
+        })
+        result.Sort(fn(left placed, right placed) i32 {
+            if left.position != right.position return left.position - right.position
+            left.at - right.at
+        })
+        result
+    }
+
+    fn cloned(self, places col.Vec<placed>) col.Vec<Todo> {
+        var result = col.NewVec<Todo>()
+        var index = 0
+        while index < places.Len() {
+            var at = 0
+            places.Visit(index, fn(place placed) void capture(&at) { at = place.at })
+            result.Push(col.At(self.Tasks, at))
+            index += 1
+        }
+        result
+    }
+
+    /// Returns the steps of a task, or the top of a list for an empty parent, in order.
+    fn Children(self, listId String, parentUid String, includeTrashed bool) col.Vec<Todo> {
+        self.cloned(self.childKeys(listId, parentUid, includeTrashed))
+    }
+
+    /// Returns every step under a task, each followed by its own.
+    fn Descendants(self, root Todo, includeTrashed bool) col.Vec<Todo> {
+        var places = col.NewVec<placed>()
+        self.collect(root.ListId, root.Uid, &places, includeTrashed)
+        self.cloned(places)
+    }
+
+    fn collect(self, listId String, parentUid String, &into col.Vec<placed>, includeTrashed bool) void {
+        const children = self.childKeys(listId, parentUid, includeTrashed)
+        var index = 0
+        while index < children.Len() {
+            var child = placed { key = 0 at = 0 position = 0 }
+            children.Visit(index, fn(place placed) void capture(&child) { child = place })
+            index += 1
+            if hasPlace(into, child.key) continue
+            into.Push(child)
+            var uid = ""
+            self.Tasks.Visit(child.at, fn(item Todo) void capture(&uid) { uid = text.Copy(item.Uid) })
+            self.collect(listId, uid, &into, includeTrashed)
+        }
+    }
+
+    /// Tells whether a task has steps.
+    fn HasChildren(self, item Todo) bool {
+        var found = false
+        self.Tasks.Each(fn(index i32, child Todo) void capture(&found, item) {
+            discard index
+            if text.Equal(child.ParentUid, item.Uid) && text.Equal(child.ListId, item.ListId) && !child.Trashed() { found = true }
+        })
+        found
+    }
+
+    /// Counts the steps under a task and those done.
+    fn Progress(self, item Todo) Progress {
+        var progress = Progress { Done = 0 Total = 0 }
+        self.Descendants(item, false).Each(fn(index i32, step Todo) void capture(&progress) {
+            discard index
+            progress.Total += 1
+            if step.Completed { progress.Done += 1 }
+        })
+        progress
+    }
+
+    fn nextPosition(self, listId String, parentUid String, except u64) i32 {
+        const siblings = self.childKeys(listId, parentUid, false)
+        var next = 0
+        siblings.Each(fn(index i32, place placed) void capture(&next, except) {
+            discard index
+            if place.key != except { next = place.position + 1 }
+        })
+        next
+    }
+
+    /// Adds a task at the end of a list or of the steps of a parent.
+    fn AddTask(&self, listId String, title String, parentUid String) Todo {
+        var item = NewTask()
+        item.ListId = text.Copy(listId)
+        item.ParentUid = text.Copy(parentUid)
+        item.Title = texts.Trim(title)
+        item.Position = self.nextPosition(listId, parentUid, 0)
+        self.Tasks.Push(item.Clone())
+        item
+    }
+
+    /// Completes or reopens a task with its steps and returns the next occurrence of a repeating one.
+    fn SetCompleted(&self, key u64, done bool, now Moment) Option<Todo> {
+        const before = self.Task(key) else { return .None }
+        discard self.Edit(key, fn(&item Todo) void capture(done, now) { applyCompleted(&item, done, now) })
+        var next Option<Todo> = .None
+        if done && !before.Completed { next = self.Repeat(key) }
+        if done {
+            const steps = self.Descendants(before, false)
+            var index = 0
+            while index < steps.Len() {
+                discard self.Edit(col.At(steps, index).Key, fn(&item Todo) void capture(now) { applyCompleted(&item, true, now) })
+                index += 1
+            }
+            return next
+        }
+        var guard = 0
+        var parent = self.ParentOf(before)
+        while guard < 64 {
+            guard += 1
+            const taken = replace parent with .None
+            const held = taken else { break }
+            discard self.Edit(held.Key, fn(&item Todo) void capture(now) { applyCompleted(&item, false, now) })
+            parent = self.ParentOf(held)
+        }
+        next
+    }
+
+    /// Adds the next occurrence of a repeating task after it.
+    fn Repeat(&self, key u64) Option<Todo> {
+        const item = self.Task(key) else { return .None }
+        const due = item.Due else { return .None }
+        if item.Rrule == "" || item.Trashed() return .None
+        const rule = ParseRepeatRule(item.Rrule) else { return .None }
+        const following = rule.NextAfter(due)
+        discard self.Edit(key, fn(&held Todo) void { held.Rrule = "" })
+        const when = following else { return .None }
+        const next = self.copyTask(item, item.ListId, item.ParentUid)
+        const advanced = rule.Advanced().ToText()
+        const reminder Option<Moment> = match item.ReminderAt {
+            Some(at): .Some(at.AddSeconds((when.Usec - due.Usec) / 1000000))
+            None: .None
+        }
+        const siblings = self.childKeys(item.ListId, item.ParentUid, false)
+        const place = item.Position
+        var index = 0
+        while index < siblings.Len() {
+            var sibling = placed { key = 0 at = 0 position = 0 }
+            siblings.Visit(index, fn(held placed) void capture(&sibling) { sibling = held })
+            index += 1
+            if sibling.key != next && sibling.position > place {
+                discard self.Edit(sibling.key, fn(&held Todo) void { held.Position += 1 })
+            }
+        }
+        const timed = item.DueHasTime
+        discard self.Edit(next, fn(&held Todo) void capture(when, timed, advanced, reminder, place) {
+            held.Due = .Some(when)
+            held.DueHasTime = timed
+            held.Rrule = text.Copy(advanced)
+            held.ReminderAt = reminder
+            held.Position = place + 1
+        })
+        const made = self.Task(next) else { return .None }
+        const steps = self.Children(item.ListId, item.Uid, false)
+        index = 0
+        while index < steps.Len() {
+            self.cloneSubtree(col.At(steps, index), made.Uid)
+            index += 1
+        }
+        .Some(made)
+    }
+
+    fn copyTask(&self, source Todo, listId String, parentUid String) u64 {
+        var copied = NewTask()
+        copied.ListId = text.Copy(listId)
+        copied.ParentUid = text.Copy(parentUid)
+        copied.Title = text.Copy(source.Title)
+        copied.Notes = text.Copy(source.Notes)
+        copied.Priority = source.Priority
+        copied.Tags = col.CloneTexts(source.Tags)
+        copied.ReminderMinutes = source.ReminderMinutes
+        copied.Due = source.Due
+        copied.DueHasTime = source.DueHasTime
+        copied.Expanded = source.Expanded
+        copied.Position = source.Position
+        const key = copied.Key
+        self.Tasks.Push($copied)
+        key
+    }
+
+    fn cloneSubtree(&self, source Todo, parentUid String) void {
+        const steps = self.Children(source.ListId, source.Uid, false)
+        const key = self.copyTask(source, source.ListId, parentUid)
+        discard self.Edit(key, fn(&item Todo) void {
+            item.Due = .None
+            item.DueHasTime = false
+            item.ReminderMinutes = -1
+        })
+        const made = self.Task(key) else { return }
+        var index = 0
+        while index < steps.Len() {
+            self.cloneSubtree(col.At(steps, index), made.Uid)
+            index += 1
+        }
+    }
+
+    /// Tells whether a task is above another.
+    fn IsAncestor(self, ancestor Todo, item Todo) bool {
+        var parent = self.ParentOf(item)
+        var guard = 0
+        while guard < 64 {
+            guard += 1
+            const taken = replace parent with .None
+            const held = taken else { return false }
+            if held.Key == ancestor.Key return true
+            parent = self.ParentOf(held)
+        }
+        false
+    }
+
+    /// Moves a task with its steps to a place among the steps of a parent.
+    fn Move(&self, key u64, listId String, parentUid String, index i32) bool {
+        const item = self.Task(key) else { return false }
+        if parentUid == item.Uid return false
+        if parentUid != "" {
+            const parent = self.Find(parentUid) else { return false }
+            if parent.Key == key || self.IsAncestor(item, parent) return false
+        }
+        const subtree = self.Descendants(item, true)
+        var siblings = col.NewVec<u64>()
+        self.childKeys(listId, parentUid, false).Each(fn(at i32, place placed) void capture(&siblings, key) {
+            discard at
+            if place.key != key { siblings.Push(place.key) }
+        })
+        var at = index
+        if at < 0 { at = 0 }
+        if at > siblings.Len() { at = siblings.Len() }
+        siblings.Insert(at, key)
+        const now = NowUtc()
+        discard self.Edit(key, fn(&held Todo) void capture(listId, parentUid, now) {
+            held.ListId = text.Copy(listId)
+            held.ParentUid = text.Copy(parentUid)
+            held.Modified = now
+        })
+        var next = 0
+        while next < subtree.Len() {
+            discard self.Edit(col.At(subtree, next).Key, fn(&held Todo) void capture(listId) { held.ListId = text.Copy(listId) })
+            next += 1
+        }
+        next = 0
+        while next < siblings.Len() {
+            var sibling u64 = 0
+            siblings.Visit(next, fn(held u64) void capture(&sibling) { sibling = held })
+            discard self.Edit(sibling, fn(&held Todo) void capture(next) { held.Position = next })
+            next += 1
+        }
+        true
+    }
+
+    /// Moves a task before or after another.
+    fn MoveNextTo(&self, key u64, target Todo, after bool) bool {
+        const item = self.Task(key) else { return false }
+        if key == target.Key || self.IsAncestor(item, target) return false
+        var index = 0
+        var found = -1
+        self.childKeys(target.ListId, target.ParentUid, false).Each(fn(at i32, place placed) void capture(&index, &found, key, target) {
+            discard at
+            if place.key == key return
+            if place.key == target.Key { found = index }
+            index += 1
+        })
+        if found < 0 { found = index }
+        self.Move(key, target.ListId, target.ParentUid, if after { found + 1 } else { found })
+    }
+
+    /// Moves a task to the end of a list.
+    fn MoveToList(&self, key u64, listId String) bool {
+        const item = self.Task(key) else { return false }
+        if self.ListIndex(listId) < 0 || (text.Equal(item.ListId, listId) && item.ParentUid == "") return false
+        self.Move(key, listId, "", 2147483647)
+    }
+
+    /// Moves a task and its steps to the trash.
+    fn Trash(&self, key u64, now Moment) void {
+        const item = self.Task(key) else { return }
+        const steps = self.Descendants(item, false)
+        discard self.Edit(key, fn(&held Todo) void capture(now) { held.TrashedAt = .Some(now) })
+        var index = 0
+        while index < steps.Len() {
+            discard self.Edit(col.At(steps, index).Key, fn(&held Todo) void capture(now) { held.TrashedAt = .Some(now) })
+            index += 1
+        }
+    }
+
+    /// Takes a task out of the trash with the steps trashed together with it.
+    fn Restore(&self, key u64) void {
+        const item = self.Task(key) else { return }
+        const stamp = item.TrashedAt
+        const subtree = self.Descendants(item, true)
+        discard self.Edit(key, fn(&held Todo) void { held.TrashedAt = .None })
+        var index = 0
+        while index < subtree.Len() {
+            const step = col.At(subtree, index)
+            index += 1
+            if step.TrashedAt.IsSome() && stamp.IsSome() && SameMoment(step.TrashedAt, stamp) {
+                discard self.Edit(step.Key, fn(&held Todo) void { held.TrashedAt = .None })
+            }
+        }
+        var parentUid = text.Copy(item.ParentUid)
+        const orphan = match self.ParentOf(item) {
+            Some(parent): parent.Trashed()
+            None: true
+        }
+        if orphan { parentUid = "" }
+        var listId = text.Copy(item.ListId)
+        if self.ListIndex(listId) < 0 {
+            listId = text.Copy(self.EnsureList().Id)
+            parentUid = ""
+            index = 0
+            while index < subtree.Len() {
+                discard self.Edit(col.At(subtree, index).Key, fn(&held Todo) void capture(listId) { held.ListId = text.Copy(listId) })
+                index += 1
+            }
+        }
+        const position = self.nextPosition(listId, parentUid, key)
+        discard self.Edit(key, fn(&held Todo) void capture(listId, parentUid, position) {
+            held.ListId = text.Copy(listId)
+            held.ParentUid = text.Copy(parentUid)
+            held.Position = position
+        })
+    }
+
+    /// Forgets a task and everything under it.
+    fn Purge(&self, key u64) void {
+        const item = self.Task(key) else { return }
+        const subtree = self.Descendants(item, true)
+        self.Remove(key)
+        var index = 0
+        while index < subtree.Len() {
+            self.Remove(col.At(subtree, index).Key)
+            index += 1
+        }
+    }
+
+    /// Forgets one task.
+    fn Remove(&self, key u64) void {
+        const index = self.IndexOf(key)
+        if index >= 0 { discard self.Tasks.RemoveAt(index) }
+    }
+
+    /// Returns the tasks in the trash that are not under another one there, the latest first.
+    fn TrashedRoots(self) col.Vec<Todo> {
+        const roots = self.selected(fn(store TaskStore, item Todo) bool {
+            if !item.Trashed() return false
+            const parent = store.ParentOf(item) else { return true }
+            !parent.Trashed()
+        })
+        var result = roots
+        result.Sort(fn(left Todo, right Todo) i32 {
+            const first = left.TrashedAt else { return 0 }
+            const second = right.TrashedAt else { return 0 }
+            second.Compare(first)
+        })
+        result
+    }
+
+    fn selected(self, wanted fn(TaskStore, Todo) bool) col.Vec<Todo> {
+        var result = col.NewVec<Todo>()
+        var index = 0
+        while index < self.Tasks.Len() {
+            var keep = false
+            self.Tasks.Visit(index, fn(item Todo) void capture(&keep, self, wanted) { keep = wanted(self, item) })
+            if keep { result.Push(col.At(self.Tasks, index)) }
+            index += 1
+        }
+        result
+    }
+
+    /// Forgets every task in the trash.
+    fn EmptyTrash(&self) void {
+        var index = self.Tasks.Len() - 1
+        while index >= 0 {
+            var trashed = false
+            self.Tasks.Visit(index, fn(item Todo) void capture(&trashed) { trashed = item.Trashed() })
+            if trashed { discard self.Tasks.RemoveAt(index) }
+            index -= 1
+        }
+    }
+
+    /// Tells whether a task is in a list and not in the trash.
+    fn Live(self, item Todo) bool { !item.Trashed() && self.ListIndex(item.ListId) >= 0 }
+
+    fn dueWhen(self, now Moment, later bool) col.Vec<Todo> {
+        const tomorrow = now.DayStart().AddDays(1)
+        var result = self.selected(fn(store TaskStore, item Todo) bool capture(tomorrow, later) {
+            const due = item.Due else { return false }
+            if item.Completed || !store.Live(item) return false
+            (due.Usec >= tomorrow.Usec) == later
+        })
+        result.Sort(byDue)
+        result
+    }
+
+    /// Returns the open tasks due today or before.
+    fn Today(self, now Moment) col.Vec<Todo> { self.dueWhen(now, false) }
+
+    /// Returns the open tasks due after today.
+    fn Upcoming(self, now Moment) col.Vec<Todo> { self.dueWhen(now, true) }
+
+    /// Returns the tasks that match a query, the open ones first.
+    fn Search(self, query String) col.Vec<Todo> {
+        var result = self.selected(fn(store TaskStore, item Todo) bool capture(query) { store.Live(item) && item.Matches(query) })
+        result.Sort(fn(left Todo, right Todo) i32 {
+            if left.Completed != right.Completed return if left.Completed { 1 } else { -1 }
+            text.Compare(gio.Utf8Casefold(left.Title), gio.Utf8Casefold(right.Title))
+        })
+        result
+    }
+
+    /// Counts the open tasks of a list.
+    fn CountOpen(self, listId String) i32 {
+        var count = 0
+        self.Tasks.Each(fn(index i32, item Todo) void capture(&count, listId) {
+            discard index
+            if !item.Completed && !item.Trashed() && text.Equal(item.ListId, listId) { count += 1 }
+        })
+        count
+    }
+
+    /// Counts the tasks in the trash.
+    fn CountTrashed(self) i32 {
+        var count = 0
+        self.Tasks.Each(fn(index i32, item Todo) void capture(&count) {
+            discard index
+            if item.Trashed() { count += 1 }
+        })
+        count
+    }
+
+    /// Returns the tasks done in a list that are not under another one done.
+    fn CompletedIn(self, listId String) col.Vec<Todo> {
+        self.selected(fn(store TaskStore, item Todo) bool capture(listId) {
+            if !text.Equal(item.ListId, listId) || item.Trashed() || !item.Completed return false
+            const parent = store.ParentOf(item) else { return true }
+            !parent.Completed
+        })
+    }
+
+    /// Returns the tasks to remind about now.
+    fn DueReminders(self, now Moment) col.Vec<Todo> {
+        const instant = now.Unix()
+        self.selected(fn(store TaskStore, item Todo) bool capture(instant) {
+            if item.Completed || !store.Live(item) return false
+            const at = item.ReminderTime() else { return false }
+            const when = at.Unix()
+            when <= instant && item.Reminded < when && instant - when <= 86400
+        })
+    }
+
+    /// Returns when the next reminder is.
+    fn NextReminder(self, now Moment) Option<Moment> {
+        const instant = now.Unix()
+        var best Option<Moment> = .None
+        self.selected(fn(store TaskStore, item Todo) bool capture(instant) {
+            if item.Completed || !store.Live(item) return false
+            const at = item.ReminderTime() else { return false }
+            at.Unix() > instant && item.Reminded < at.Unix()
+        }).Each(fn(index i32, item Todo) void capture(&best) {
+            discard index
+            const at = item.ReminderTime() else { return }
+            const earlier = match best {
+                Some(held): at.Compare(held) < 0
+                None: true
+            }
+            if earlier { best = .Some(at) }
+        })
+        best
+    }
+
+    /// Returns every task of a list, each followed by its steps.
+    fn InOrder(self, listId String) col.Vec<Todo> {
+        var places = col.NewVec<placed>()
+        self.collect(listId, "", &places, false)
+        self.cloned(places)
+    }
+}
+
+struct placed {
+    key u64
+    at i32
+    position i32
+}
+
+fn hasPlace(places col.Vec<placed>, key u64) bool {
+    var found = false
+    places.Each(fn(index i32, place placed) void capture(&found, key) {
+        discard index
+        if place.key == key { found = true }
+    })
+    found
+}
+
+/// Creates a store without lists.
+fn NewTaskStore() TaskStore { TaskStore { Lists = col.NewVec<TaskList>() Tasks = col.NewVec<Todo>() } }

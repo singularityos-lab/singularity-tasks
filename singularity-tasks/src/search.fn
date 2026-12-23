@@ -1,0 +1,135 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import std.text
+import tasks
+import texts
+
+fn maxResults() i32 { 12 }
+
+fn addPrefix() String { "add:" }
+
+fn joinTerms(terms texts.List) String { texts.Trim(texts.Join(terms, " ")) }
+
+fn typedTask(terms texts.List) String {
+    const query = joinTerms(terms)
+    if !text.StartsWith(query, "+") return ""
+    texts.Trim(texts.Slice(query, 1, text.ByteLen(query)))
+}
+
+fn findResults(terms texts.List) texts.List {
+    var ids = texts.NewList()
+    const typed = typedTask(terms)
+    if typed != "" {
+        ids.Append(addPrefix() + typed)
+        return ids
+    }
+    const query = joinTerms(terms)
+    if tasks.CharCount(query) < 2 || hasLoadError() return ids
+    const found = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(query) { store.Search(query) })
+    var index = 0
+    while index < found.Len() && ids.Len() < maxResults() {
+        const item = col.At(found, index)
+        index += 1
+        if texts.Trim(item.Title) != "" { ids.Append(text.Copy(item.Uid)) }
+    }
+    ids
+}
+
+fn quickMeta(id String, now tasks.Moment) sinty.SearchMeta {
+    const typed = texts.Slice(id, text.ByteLen(addPrefix()), text.ByteLen(id))
+    const entry = tasks.ParseQuickEntry(typed, now)
+    var parts = texts.NewList()
+    if entry.Due.IsSome() {
+        var probe = tasks.NewTask()
+        probe.Due = entry.Due
+        probe.DueHasTime = entry.DueHasTime
+        parts.Append(i18n.Fill1(tasks.Tr("Due %s"), tasks.FormatDue(probe, now)))
+    }
+    match entry.Priority {
+        None: {}
+        _: parts.Append(i18n.Fill1(tasks.Tr("%s Priority"), tasks.PriorityLabel(entry.Priority)))
+    }
+    entry.Tags.Each(fn(index i32, tag String) void capture(&parts) {
+        discard index
+        parts.Append("#" + tag)
+    })
+    sinty.SearchMeta {
+        Id = text.Copy(id)
+        Name = i18n.Fill1(tasks.Tr("Add “%s”"), if entry.Title != "" { text.Copy(entry.Title) } else { text.Copy(typed) })
+        Description = if parts.Len() > 0 { texts.Join(parts, ", ") } else { tasks.Tr("New task in Tasks") }
+        Icon = "dev.sinty.tasks"
+        Score = 1000.0
+    }
+}
+
+fn taskMeta(item tasks.Todo, now tasks.Moment, score f64) sinty.SearchMeta {
+    var parts = texts.NewList()
+    if item.Completed { parts.Append(tasks.Tr("Done")) }
+    if !item.Completed && item.Due.IsSome() { parts.Append(i18n.Fill1(tasks.Tr("Due %s"), tasks.FormatDue(item, now))) }
+    match listAt(item.ListId) {
+        Some(list): parts.Append(text.Copy(list.Name))
+        None: {}
+    }
+    sinty.SearchMeta {
+        Id = text.Copy(item.Uid)
+        Name = text.Copy(item.Title)
+        Description = texts.Join(parts, ", ")
+        Icon = "dev.sinty.tasks"
+        Score = score
+    }
+}
+
+fn describeResults(call sinty.SearchCall) void {
+    const now = tasks.NowLocal()
+    var metas = sinty.NewSearchMetas()
+    var score = 100.0
+    var index = 0
+    while index < call.Ids.Len() {
+        const id = call.Ids.At(index)
+        index += 1
+        if text.StartsWith(id, addPrefix()) {
+            metas.Add(quickMeta(id, now))
+            continue
+        }
+        const item = taskByUid(id) else { continue }
+        const meta = taskMeta(item, now, score)
+        score -= 1.0
+        if item.Completed {
+            metas.Add(meta)
+            continue
+        }
+        var buttons = sinty.NewSearchActions()
+        buttons.Add("complete", tasks.Tr("Mark as Done"), "object-select-symbolic")
+        metas.AddWithActions(meta, &buttons)
+    }
+    sinty.ReplySearchMetas(call, &metas)
+}
+
+/// Answers the desktop search: finds tasks, and adds one when the words start with a plus.
+fn answerSearch(call sinty.SearchCall) void {
+    if call.Method == "GetInitialResultSet" || call.Method == "GetSubsearchResultSet" {
+        sinty.ReplySearchResults(call, findResults(call.Terms))
+        return
+    }
+    if call.Method == "GetResultMetas" {
+        describeResults(call)
+        return
+    }
+    sinty.ReplySearchDone(call)
+    if call.Method == "ActivateAction" {
+        if call.Action == "complete" { setTaskDone(call.Id, true) }
+        return
+    }
+    if call.Method == "LaunchSearch" {
+        showWindow()
+        return
+    }
+    if text.StartsWith(call.Id, addPrefix()) {
+        discard quickAddText(texts.Slice(call.Id, text.ByteLen(addPrefix()), text.ByteLen(call.Id)), false)
+        return
+    }
+    revealTask(call.Id)
+}

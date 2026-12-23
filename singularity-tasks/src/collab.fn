@@ -1,0 +1,422 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.bytes
+import std.json as json
+import std.path
+import std.text
+import tasks
+
+struct sharedList implements col.Cloner<sharedList> {
+    session services.CollabSession
+    document services.CollabDocument
+    binding services.CollabUnitsBinding
+    host String
+
+    fn Clone(self) sharedList {
+        sharedList {
+            session = self.session.Clone()
+            document = self.document.Clone()
+            binding = self.binding.Clone()
+            host = text.Copy(self.host)
+        }
+    }
+}
+
+struct collabState {
+    links col.Map<sharedList>
+    saveSource u32
+}
+
+@threadlocal
+var shares collabState = collabState { links = col.NewMap<sharedList>() saveSource = 0 }
+
+fn nameKey() String { "~name" }
+
+fn sharedListsPath() String { path.Parent(tasks.DefaultStoragePath()) + "/shared-lists.json" }
+
+fn linkOf(listId String) Option<sharedList> {
+    shares.With(fn(state collabState) Option<sharedList> capture(listId) { col.Get(state.links, listId) })
+}
+
+fn everyLink() col.Map<sharedList> { shares.With(fn(state collabState) col.Map<sharedList> { col.CloneMap(state.links) }) }
+
+fn dropLink(listId String) void {
+    const removed = shares.Edit(fn(&state collabState) Option<sharedList> capture(listId) { state.links.Remove(listId) }) else { return }
+    removed.binding.Release()
+}
+
+fn keepLink(listId String, link sharedList) void {
+    shares.Edit(fn(&state collabState) void capture(listId, link) { state.links.Set(listId, link.Clone()) })
+}
+
+fn sayStatus(message String) void {
+    const window = openTasksWindow() else { return }
+    window.Shell.AddToast(sinty.NewToast(message))
+}
+
+/// Tells whether a list is shared with other people.
+fn isSharedList(id String) bool { linkOf(id).IsSome() }
+
+/// Tells whether a list is shared from this device.
+fn hostsSharedList(id String) bool {
+    match linkOf(id) {
+        Some(link): link.session.Hosting()
+        None: false
+    }
+}
+
+fn writeMember(&writer sjson.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn sharedTaskText(item tasks.Todo) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writeMember(&writer, "title", item.Title)
+    if item.Notes != "" { writeMember(&writer, "notes", item.Notes) }
+    if item.ParentUid != "" { writeMember(&writer, "parent", item.ParentUid) }
+    match item.Due {
+        Some(due): writeMember(&writer, "due", tasks.FormatStoredDate(due, item.DueHasTime))
+        None: {}
+    }
+    if tasks.PriorityValue(item.Priority) != 0 {
+        writer.SetMemberName("priority")
+        writer.AddIntValue(i64.From(tasks.PriorityValue(item.Priority)))
+    }
+    if item.Tags.Len() > 0 {
+        writer.SetMemberName("tags")
+        writer.BeginArray()
+        item.Tags.Each(fn(index i32, tag String) void capture(&writer) {
+            discard index
+            writer.AddStringValue(tag)
+        })
+        writer.EndArray()
+    }
+    writer.SetMemberName("completed")
+    writer.AddBooleanValue(item.Completed)
+    match item.CompletedAt {
+        Some(at): writeMember(&writer, "completed_at", at.Iso())
+        None: {}
+    }
+    writer.SetMemberName("position")
+    writer.AddIntValue(i64.From(item.Position))
+    if item.Rrule != "" { writeMember(&writer, "rrule", item.Rrule) }
+    if item.ReminderMinutes >= 0 {
+        writer.SetMemberName("reminder_minutes")
+        writer.AddIntValue(i64.From(item.ReminderMinutes))
+    }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn takeSmall(&fields json.Object, name String, fallback i32) i32 {
+    const value = i32.From(sjson.TakeInt(&fields, name, i64.From(fallback))) else { return fallback }
+    value
+}
+
+fn sharedTags(&fields json.Object) col.Vec<String> {
+    var tags = col.NewVec<String>()
+    const found = sjson.TakeArray(&fields, "tags") else { return tags }
+    var values = $found
+    while true {
+        const value = values.PopFront() else { break }
+        const tag = sjson.TextOf(value) else { continue }
+        tags.Push($tag)
+    }
+    tags
+}
+
+fn applyShared(&item tasks.Todo, &fields json.Object) void {
+    item.Title = sjson.TakeText(&fields, "title", "")
+    item.Notes = sjson.TakeText(&fields, "notes", "")
+    item.ParentUid = sjson.TakeText(&fields, "parent", "")
+    const due = tasks.ParseStoredDate(sjson.TakeText(&fields, "due", ""))
+    item.Due = due.At
+    item.DueHasTime = due.WithTime
+    const priority = sjson.TakeInt(&fields, "priority", 0)
+    item.Priority = tasks.PriorityOf(if priority > 3 { 3 } else { priority })
+    item.Tags = sharedTags(&fields)
+    item.Completed = sjson.TakeBool(&fields, "completed", false)
+    item.CompletedAt = tasks.ParseStoredDate(sjson.TakeText(&fields, "completed_at", "")).At
+    item.Position = takeSmall(&fields, "position", item.Position)
+    item.Rrule = sjson.TakeText(&fields, "rrule", "")
+    item.ReminderMinutes = takeSmall(&fields, "reminder_minutes", -1)
+    item.Modified = tasks.NowUtc()
+}
+
+fn listUnits(listId String) col.Map<String> {
+    var units = col.NewMap<String>()
+    const list = listAt(listId) else { return units }
+    units.Set(nameKey(), text.Copy(list.Name))
+    readStore<void>(fn(store tasks.TaskStore) void capture(&units, listId) {
+        store.Tasks.Each(fn(index i32, item tasks.Todo) void capture(&units, listId) {
+            discard index
+            if item.Trashed() || !text.Equal(item.ListId, listId) return
+            units.Set(item.Uid, sharedTaskText(item))
+        })
+    })
+    units
+}
+
+fn applyUnit(&store tasks.TaskStore, listId String, uid String, value Option<String>, now tasks.Moment) void {
+    const known = store.Find(uid)
+    var fields = json.NewObject()
+    match value {
+        Some(content): {
+            const decoded = services.CollabDecode(content) else { return }
+            fields = $decoded
+        }
+        None: {
+            const gone = known else { return }
+            if text.Equal(gone.ListId, listId) && !gone.Trashed() { store.Trash(gone.Key, now) }
+            return
+        }
+    }
+    var key u64 = 0
+    match known {
+        Some(item): {
+            if item.ListId != listId return
+            key = item.Key
+            if item.Trashed() { store.Restore(key) }
+        }
+        None: {
+            var fresh = tasks.NewTaskWith(uid)
+            fresh.ListId = text.Copy(listId)
+            fresh.Created = now
+            key = fresh.Key
+            store.Tasks.Push($fresh)
+        }
+    }
+    discard store.Edit(key, fn(&item tasks.Todo) void capture(&fields) { applyShared(&item, &fields) })
+}
+
+fn applyUnits(listId String, changed col.Map<Option<String>>) void {
+    if listAt(listId).IsNone() return
+    const now = tasks.NowUtc()
+    editStore<void>(fn(&store tasks.TaskStore) void capture(listId, changed, now) {
+        changed.Each(fn(uid String, value Option<String>) void capture(&store, listId, now) {
+            if !text.Equal(uid, nameKey()) {
+                applyUnit(&store, listId, uid, value, now)
+                return
+            }
+            match value {
+                Some(name): { if text.ByteLen(name) > 0 { store.RenameList(listId, name) } }
+                None: {}
+            }
+        })
+    })
+    NotifyStore()
+    scheduleSave()
+}
+
+fn bindList(listId String, document services.CollabDocument, title String, from String) sharedList {
+    const reads = text.Copy(listId)
+    const writes = text.Copy(listId)
+    const binding = services.NewCollabUnitsBinding(
+        document,
+        fn() col.Map<String> capture($reads) { listUnits(reads) },
+        fn(changed col.Map<Option<String>>, author String) void capture($writes) {
+            discard author
+            applyUnits(writes, changed)
+        }
+    )
+    discard document.ConnectChanged(fn(change services.CollabChange) void {
+        discard change
+        queueCollabSave()
+    })
+    const session = services.NewCollabSession("TaskList", title, document.Shared)
+    discard session.ConnectPersonJoined(fn(name String) void { sayStatus(i18n.Fill1(tasks.Tr("%s joined the list"), name)) })
+    discard session.ConnectPersonLeft(fn(name String) void { sayStatus(i18n.Fill1(tasks.Tr("%s left the list"), name)) })
+    const ended = text.Copy(listId)
+    discard session.ConnectClosed(fn() void capture($ended) {
+        dropLink(ended)
+        queueCollabSave()
+        sayStatus(tasks.Tr("List no longer shared"))
+    })
+    const link = sharedList { session = session document = document.Clone() binding = binding host = text.Copy(from) }
+    keepLink(listId, link)
+    link
+}
+
+/// Lets the person choose who shares a list.
+fn shareList(list tasks.TaskList, anchor sit.Widget) void {
+    const link = match linkOf(list.Id) {
+        Some(known): known
+        None: {
+            const document = services.NewCollabDocument()
+            document.LoadValues(listUnits(list.Id))
+            bindList(list.Id, document, list.Name, "")
+        }
+    }
+    link.session.PickAndShare(anchor, fn(person services.CollabPerson) void {
+        queueCollabSave()
+        sayStatus(i18n.Fill1(tasks.Tr("Invitation sent to %s"), person.Name))
+    })
+}
+
+/// Stops sharing a list, or leaves it.
+fn stopSharedList(id String) void {
+    const link = linkOf(id) else { return }
+    link.session.Stop(fn() void {})
+}
+
+/// Lets the person choose who gets a copy of a task.
+fn sendSharedTask(item tasks.Todo, anchor sit.Widget) void {
+    const body = if item.Notes != "" { item.Title + "\n\n" + item.Notes } else { text.Copy(item.Title) }
+    services.CollabSendTo(anchor, "Task", item.Title, sharedTaskText(item), body, fn(person services.CollabPerson) void {
+        sayStatus(i18n.Fill1(tasks.Tr("Sent to %s"), person.Name))
+    })
+}
+
+fn receivingList(&store tasks.TaskStore) tasks.TaskList {
+    var index = 0
+    while index < store.Lists.Len() {
+        const list = col.At(store.Lists, index)
+        index += 1
+        if !list.Online() && !isSharedList(list.Id) return list
+    }
+    store.AddList(tasks.Tr("Inbox"))
+}
+
+/// Adds a task another person sent and shows it; returns what went wrong, or empty.
+fn receiveTask(payload String, from String) String {
+    const decoded = services.CollabDecode(payload) else { return "not a task" }
+    var fields = $decoded
+    const uid = editStore<String>(fn(&store tasks.TaskStore) String capture(&fields) {
+        const list = receivingList(&store)
+        const added = store.AddTask(list.Id, "", "")
+        discard store.Edit(added.Key, fn(&item tasks.Todo) void capture(&fields) {
+            applyShared(&item, &fields)
+            item.ParentUid = ""
+            item.Completed = false
+            item.CompletedAt = .None
+        })
+        text.Copy(added.Uid)
+    })
+    NotifyStore()
+    flush()
+    revealTask(uid)
+    sayStatus(i18n.Fill1(tasks.Tr("Task received from %s"), from))
+    ""
+}
+
+/// Joins a list another person shares.
+fn joinList(session String, title String, snapshot String, from String) void {
+    const name = if title != "" { text.Copy(title) } else { tasks.Tr("Shared List") }
+    const list = editStore<tasks.TaskList>(fn(&store tasks.TaskStore) tasks.TaskList capture(name) { store.AddList(name) })
+    const document = services.NewCollabDocument()
+    document.Shared.Load(snapshot)
+    const link = bindList(list.Id, document, title, from)
+    var every = col.NewMap<Option<String>>()
+    document.Values().Each(fn(key String, value String) void capture(&every) { every.Set(key, .Some(text.Copy(value))) })
+    applyUnits(list.Id, every)
+    link.binding.AdoptLocal()
+    link.session.Join(session, from)
+    queueCollabSave()
+    flush()
+    showWindow()
+    const shownName = match listAt(list.Id) {
+        Some(found): text.Copy(found.Name)
+        None: name
+    }
+    sayStatus(i18n.Fill2(tasks.Tr("You share %s with %s"), shownName, from))
+}
+
+/// Follows the lists other people change.
+fn startCollab(host sinty.AppHost) void {
+    discard host
+    OnStoreChanged(fn() void {
+        everyLink().Each(fn(id String, link sharedList) void {
+            discard id
+            link.binding.LocalChanged()
+        })
+        queueCollabSave()
+    })
+}
+
+/// Goes on sharing the lists that were shared when the app closed.
+fn restoreCollab() void {
+    if !services.CollabInstalled() || !gio.FileTest(sharedListsPath(), gio.FileTestExists()) return
+    const data = gio.ReadTextFile(sharedListsPath(), 268435456) else { return }
+    const decoded = services.CollabDecode(data) else { return }
+    var root = $decoded
+    const found = sjson.TakeArray(&root, "lists") else { return }
+    var rows = $found
+    while true {
+        const row = rows.PopFront() else { break }
+        match $row {
+            Object(fields): {
+                var link = $fields
+                restoreLink(&link)
+            }
+            _: {}
+        }
+    }
+}
+
+fn restoreLink(&fields json.Object) void {
+    const listId = sjson.TakeText(&fields, "list", "")
+    const sessionId = sjson.TakeText(&fields, "session", "")
+    const list = listAt(listId) else { return }
+    if sessionId == "" return
+    const document = services.NewCollabDocument()
+    document.Shared.Load(sjson.TakeText(&fields, "doc", ""))
+    const from = sjson.TakeText(&fields, "host", "")
+    const link = bindList(listId, document, list.Name, from)
+    const hosting = sjson.TakeBool(&fields, "hosting", false)
+    const binding = link.binding.Clone()
+    const wanted = text.Copy(listId)
+    link.session.Resume(sessionId, hosting, from, fn(resumed bool) void capture($wanted, binding) {
+        if resumed {
+            binding.LocalChanged()
+            return
+        }
+        dropLink(wanted)
+        queueCollabSave()
+    })
+}
+
+fn queueCollabSave() void {
+    const waiting = shares.With(fn(state collabState) bool { state.saveSource != 0 })
+    if waiting return
+    const id = sit.AddTimeout(sit.PriorityDefault(), 500, fn() bool {
+        shares.Edit(fn(&state collabState) void { state.saveSource = 0 })
+        saveCollab()
+        false
+    })
+    shares.Edit(fn(&state collabState) void capture(id) { state.saveSource = id })
+}
+
+/// Writes the lists that are shared now.
+fn saveCollab() void {
+    var writer = sjson.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("lists")
+    writer.BeginArray()
+    everyLink().Each(fn(id String, link sharedList) void capture(&writer) {
+        if !link.session.Active() return
+        writer.BeginObject()
+        writeMember(&writer, "list", id)
+        writeMember(&writer, "session", link.session.Id())
+        writer.SetMemberName("hosting")
+        writer.AddBooleanValue(link.session.Hosting())
+        writeMember(&writer, "host", link.host)
+        writeMember(&writer, "doc", link.document.Shared.Snapshot())
+        writer.EndObject()
+    })
+    writer.EndArray()
+    writer.EndObject()
+    discard gio.MkdirWithParents(path.Parent(sharedListsPath()), 448)
+    match gio.FileSetContentsFull(sharedListsPath(), bytes.FromText(writer.Text()), gio.FileSetContentsFlagsConsistent(), 384) {
+        Ok: {}
+        Err(problem): warnTasks(problem.Message)
+    }
+}

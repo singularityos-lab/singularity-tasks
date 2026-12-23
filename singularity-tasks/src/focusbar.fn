@@ -1,0 +1,108 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import tasks
+
+/// The bar that shows the running focus timer.
+struct FocusBar {
+    Revealer sit.Revealer
+    ring sinty.CircularProgress
+    phase sit.Label
+    title sit.Label
+    time sit.Label
+    pause sit.Button
+    lines sit.Box
+
+    /// Opens the task of the timer when the bar is pressed and follows the timer.
+    fn Connect(self, window TasksWindow) void {
+        const click = sit.NewGestureClick()
+        discard click.OnReleased(fn(presses i32, x f64, y f64) void capture(window) {
+            discard presses
+            discard x
+            discard y
+            const item = taskByUid(focusTaskUid()) else { return }
+            window.ShowTask(item.Key)
+        })
+        self.lines.AddController(click)
+        self.Sync()
+    }
+
+    /// Shows the state of the timer and tells whether the bar came or went.
+    fn Sync(self) bool {
+        const before = self.Revealer.GetRevealChild()
+        const timer = focusTimer()
+        self.Revealer.SetRevealChild(timer.Running())
+        if !timer.Running() return before
+        const now = nowSeconds()
+        const untitled = tasks.Tr("Untitled Task")
+        match taskByUid(timer.TaskUid) {
+            Some(item): self.title.SetLabel(shownTitle(item, untitled))
+            None: self.title.SetLabel(untitled)
+        }
+        const phase = match timer.Phase {
+            Focus: tasks.Tr("Focus")
+            _: tasks.Tr("Break")
+        }
+        self.phase.SetLabel(if timer.Paused { i18n.Fill1(tasks.Tr("%s, paused"), phase) } else { phase })
+        self.time.SetLabel(tasks.FocusClock(timer.Remaining(now)))
+        self.ring.SetFraction(timer.Fraction(now))
+        self.pause.SetIconName(if timer.Paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" })
+        self.pause.SetTooltipText(if timer.Paused { tasks.Tr("Resume (Ctrl+P)") } else { tasks.Tr("Pause (Ctrl+P)") })
+        !before
+    }
+}
+
+fn roundButton(icon String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.SetValign(.Center)
+    button
+}
+
+/// Builds the bar, hidden while no timer runs.
+fn NewFocusBar() FocusBar {
+    const bar = sit.NewBox(.Horizontal, 12)
+    bar.AddCssClass("tasks-focus")
+    const ring = sinty.NewCircularProgress(36)
+    ring.Widget.AddCssClass("tasks-progress")
+    ring.Widget.SetValign(.Center)
+    bar.Append(ring.Widget)
+    const lines = sit.NewBox(.Vertical, 0)
+    lines.SetHexpand(true)
+    lines.SetValign(.Center)
+    const phase = sit.NewLabel("")
+    phase.SetXalign(0.0)
+    phase.AddCssClass("caption")
+    phase.AddCssClass("dim-label")
+    lines.Append(phase)
+    const title = sit.NewLabel("")
+    title.SetXalign(0.0)
+    title.SetEllipsize(.End)
+    title.AddCssClass("heading")
+    lines.Append(title)
+    bar.Append(lines)
+    const time = sit.NewLabel("")
+    time.AddCssClass("title-2")
+    time.AddCssClass("tasks-focus-time")
+    time.SetValign(.Center)
+    bar.Append(time)
+    const pause = roundButton("media-playback-pause-symbolic")
+    discard pause.OnClicked(fn() void { toggleFocusPause() })
+    bar.Append(pause)
+    const stop = roundButton("media-playback-stop-symbolic")
+    stop.SetTooltipText(tasks.Tr("Stop Focus Timer (Ctrl+Shift+T)"))
+    discard stop.OnClicked(fn() void { stopFocus() })
+    bar.Append(stop)
+    FocusBar {
+        Revealer = slideRevealer(bar)
+        ring = ring
+        phase = phase
+        title = title
+        time = time
+        pause = pause
+        lines = lines
+    }
+}

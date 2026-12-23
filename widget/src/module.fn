@@ -1,0 +1,23 @@
+package taskswidget
+
+import sinty
+
+extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
+
+@threadlocal
+var kept Option<sinty.OverviewWidgetProvider> = .None
+
+extern c fn WidgetEntry() String as singularity_tasks_widget_new {
+    const provider = NewTodayProvider()
+    const handle = sinty.OverviewWidgetProviderHandle(provider)
+    kept.Edit(fn(&held Option<sinty.OverviewWidgetProvider>) void capture(provider) {
+        held = .Some(provider.Clone())
+    })
+    handle
+}
+
+extern c fn CardEntry(intent String, args String, result String) u64 as singularity_tasks_card_new {
+    const card = NewAgentCard(intent, args, result) else { return 0 }
+    const id = card.Id()
+    (u64.From(id.Generation) << 32) | u64.From(id.Slot)
+}

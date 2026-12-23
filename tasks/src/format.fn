@@ -1,0 +1,52 @@
+package tasks
+
+import sinty.i18n as i18n
+import std.format
+
+fn wholeDays(usec i64) i64 {
+    const day i64 = 86400000000
+    if usec >= 0 return (usec + day / 2) / day
+    0 - ((0 - usec + day / 2) / day)
+}
+
+/// Names a day the way people do near today.
+fn FormatDay(date Moment, now Moment) String {
+    const days = wholeDays(date.DayStart().Usec - now.DayStart().Usec)
+    if days == 0 return Tr("Today")
+    if days == 1 return Tr("Tomorrow")
+    if days == -1 return Tr("Yesterday")
+    if days > 1 && days < 7 return date.Format("%A")
+    if date.Local().GetYear() == now.Local().GetYear() return date.Format("%-d %b")
+    date.Format("%-d %b %Y")
+}
+
+/// Writes the hour of a moment.
+fn FormatTime(date Moment) String { date.Format("%H:%M") }
+
+/// Writes when a task is due.
+fn FormatDue(item Todo, now Moment) String {
+    const due = item.Due else { return "" }
+    const day = FormatDay(due, now)
+    if !item.DueHasTime return day
+    i18n.Fill2(Tr("%s, %s"), day, FormatTime(due))
+}
+
+/// Writes a day and an hour.
+fn FormatMoment(moment Option<Moment>, now Moment) String {
+    const at = moment else { return "" }
+    i18n.Fill2(Tr("%s, %s"), FormatDay(at, now), FormatTime(at))
+}
+
+/// Names how long before the due date a reminder comes.
+fn FormatReminderChoice(minutes i32) String {
+    if minutes < 0 return Tr("Never")
+    if minutes == 0 return Tr("When Due")
+    if minutes % 1440 == 0 return countedText(TrN("%d Day Before", "%d Days Before", minutes / 1440), minutes / 1440)
+    if minutes % 60 == 0 return countedText(TrN("%d Hour Before", "%d Hours Before", minutes / 60), minutes / 60)
+    countedText(TrN("%d Minute Before", "%d Minutes Before", minutes), minutes)
+}
+
+fn padded(value i64) String {
+    if value < 10 return "0" + format.I64(value)
+    format.I64(value)
+}

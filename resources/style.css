@@ -1,0 +1,161 @@
+.tasks-list {
+    background: transparent;
+    padding: 0 16px 24px 16px;
+}
+
+.tasks-list > row {
+    border-radius: 12px;
+    padding: 7px 8px;
+    margin: 1px 0;
+}
+
+.tasks-list > row:selected {
+    background-color: alpha(@accent_bg_color, 0.14);
+    color: inherit;
+}
+
+.tasks-row-done .tasks-title {
+    text-decoration: line-through;
+    opacity: 0.55;
+}
+
+.tasks-title {
+    font-weight: 500;
+}
+
+.tasks-meta {
+    font-size: 12px;
+    opacity: 0.65;
+}
+
+.tasks-overdue {
+    color: @error_color;
+    opacity: 1;
+    font-weight: 600;
+}
+
+.tasks-due-today {
+    color: @accent_color;
+    opacity: 1;
+    font-weight: 600;
+}
+
+.tasks-tag {
+    font-size: 11px;
+    padding: 0 7px;
+    border-radius: 99px;
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+.tasks-count {
+    font-size: 12px;
+    font-feature-settings: "tnum";
+    opacity: 0.55;
+}
+
+.tasks-progress {
+    color: @accent_bg_color;
+}
+
+.tasks-priority-high {
+    color: #e01b24;
+}
+
+.tasks-priority-medium {
+    color: #e5a50a;
+}
+
+.tasks-priority-low {
+    color: #3584e4;
+}
+
+.tasks-expander {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+}
+
+.tasks-add {
+    border-radius: 12px;
+    padding: 4px 10px;
+    min-height: 34px;
+}
+
+.tasks-drop-before {
+    box-shadow: inset 0 2px 0 0 @accent_bg_color;
+}
+
+.tasks-drop-after {
+    box-shadow: inset 0 -2px 0 0 @accent_bg_color;
+}
+
+.tasks-drop-into,
+.tasks-drop-list {
+    background-color: alpha(@accent_bg_color, 0.2);
+}
+
+.tasks-dragging {
+    opacity: 0.4;
+}
+
+.tasks-panel {
+    padding: 18px;
+    border-radius: 20px;
+    background-color: alpha(@window_fg_color, 0.05);
+}
+
+.tasks-panel-heading {
+    font-weight: 700;
+    font-size: 13px;
+    opacity: 0.8;
+}
+
+.tasks-detail-title {
+    font-size: 17px;
+    font-weight: 700;
+    background: transparent;
+    box-shadow: none;
+    border: none;
+}
+
+label.tasks-detail-title {
+    padding: 6px 9px;
+}
+
+.tasks-notes {
+    border-radius: 12px;
+    background-color: @view_bg_color;
+}
+
+.tasks-notes textview,
+.tasks-notes text {
+    background: transparent;
+}
+
+.tasks-focus {
+    margin: 0 24px 10px 24px;
+    padding: 10px 14px;
+    border-radius: 16px;
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+
+.tasks-day {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    font-size: 12px;
+}
+
+.tasks-day:checked {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+}
+
+.tasks-focus-time {
+    font-feature-settings: "tnum";
+}
+
+.tasks-parent-link {
+    font-size: 12px;
+    padding: 2px 8px;
+}

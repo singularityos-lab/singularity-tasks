@@ -1,0 +1,78 @@
+package taskswidget
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sit
+import sit.gio as gio
+import std.format
+import std.json as tree
+import tasks
+import texts
+
+fn cardRows() i32 { 7 }
+
+fn uidOf($node tree.Value) String {
+    match node {
+        Object(fields): {
+            var object = $fields
+            sjson.TakeText(&object, "uid", "")
+        }
+        _: ""
+    }
+}
+
+fn resultUids($root tree.Value) texts.List {
+    var uids = texts.NewList()
+    match root {
+        Array(found): {
+            var items = $found
+            while true {
+                const entry = items.PopFront() else { break }
+                uids.Append(uidOf($entry))
+            }
+        }
+        Object(fields): {
+            var object = $fields
+            uids.Append(sjson.TakeText(&object, "uid", ""))
+        }
+        _: uids.Append("")
+    }
+    uids
+}
+
+/// Creates the card that shows the tasks an intent answered with, or nothing when they cannot be read.
+fn NewAgentCard(intent String, args String, result String) Option<sit.WidgetRef> {
+    discard intent
+    discard args
+    const root = tree.Parse(result) else { return .None }
+    const uids = resultUids($root)
+    const read = gio.FileGetContents(tasks.DefaultStoragePath()) else { return .None }
+    const data = read.Text() else { return .None }
+    const store = tasks.DeserializeStore(data) else { return .None }
+    EnsureRowsCss()
+    const now = tasks.NowLocal()
+    const list = sit.NewBox(.Vertical, 2)
+    var shown = 0
+    var index = 0
+    while index < uids.Len() {
+        const item = store.Find(uids.At(index)) else {
+            index += 1
+            continue
+        }
+        index += 1
+        if shown == cardRows() {
+            list.Append(moreButton(i18n.Fill1(tasks.Tr("%d more"), format.I32(uids.Len() - shown))))
+            break
+        }
+        list.Append(TaskRow(item, now))
+        shown += 1
+    }
+    if shown == 0 {
+        const none = sit.NewLabel(tasks.Tr("Nothing to do"))
+        none.AddCssClass("dim-label")
+        none.SetXalign(0.0)
+        list.Append(none)
+    }
+    .Some(list.AsWidget())
+}

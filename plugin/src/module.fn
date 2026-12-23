@@ -1,0 +1,7 @@
+package tasksbadge
+
+extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
+
+extern c fn ActivateEntry() void as singularity_tasks_badge_activate { Activate() }
+
+extern c fn DeactivateEntry() void as singularity_tasks_badge_deactivate { Deactivate() }

@@ -1,0 +1,106 @@
+package main
+
+import sinty
+import sinty.collections as col
+import std.text
+import tasks
+
+struct liveStore {
+    store tasks.TaskStore
+    changed sinty.Handlers
+}
+
+@threadlocal
+var live liveStore = liveStore { store = tasks.NewTaskStore() changed = sinty.NewHandlers() }
+
+/// Reads the lists and tasks of the app.
+fn readStore<T>(read fn(tasks.TaskStore) T) T {
+    live.With(fn(state liveStore) T capture(read) { read(state.store) })
+}
+
+/// Changes the lists and tasks of the app; NotifyStore tells the rest of the app.
+fn editStore<T>(change fn(&tasks.TaskStore) T) T {
+    live.Edit(fn(&state liveStore) T capture(change) { change(&state.store) })
+}
+
+/// Tells every listener that the lists or tasks changed.
+fn NotifyStore() void {
+    const batch = live.Edit(fn(&state liveStore) sinty.HandlerBatch { state.changed.Take() })
+    batch.Call()
+    var pending Option<sinty.HandlerBatch> = .Some(batch)
+    live.Edit(fn(&state liveStore) void capture(&pending) {
+        match replace pending with .None {
+            Some(called): state.changed.Restore($called)
+            None: {}
+        }
+    })
+}
+
+/// Runs a handler after every change of the lists or tasks.
+fn OnStoreChanged($handler fn() void) void {
+    var pending Option<fn() void> = .Some(handler)
+    live.Edit(fn(&state liveStore) void capture(&pending) {
+        match replace pending with .None {
+            Some(added): { discard state.changed.Add($added) }
+            None: {}
+        }
+    })
+}
+
+/// Returns a copy of a task.
+fn taskAt(key u64) Option<tasks.Todo> {
+    readStore<Option<tasks.Todo>>(fn(store tasks.TaskStore) Option<tasks.Todo> capture(key) { store.Task(key) })
+}
+
+/// Finds a task by uid.
+fn taskByUid(uid String) Option<tasks.Todo> {
+    readStore<Option<tasks.Todo>>(fn(store tasks.TaskStore) Option<tasks.Todo> capture(uid) { store.Find(uid) })
+}
+
+/// Changes one task in place.
+fn editTask(key u64, change fn(&tasks.Todo) void) void {
+    discard editStore<bool>(fn(&store tasks.TaskStore) bool capture(key, change) { store.Edit(key, change) })
+}
+
+/// Returns a copy of a list.
+fn listAt(id String) Option<tasks.TaskList> {
+    readStore<Option<tasks.TaskList>>(fn(store tasks.TaskStore) Option<tasks.TaskList> capture(id) { store.List(id) })
+}
+
+/// Returns a copy of every list, in order.
+fn everyList() col.Vec<tasks.TaskList> {
+    readStore<col.Vec<tasks.TaskList>>(fn(store tasks.TaskStore) col.Vec<tasks.TaskList> { col.CloneVec(store.Lists) })
+}
+
+/// Returns how many lists there are.
+fn listCount() i32 { readStore<i32>(fn(store tasks.TaskStore) i32 { store.Lists.Len() }) }
+
+/// Tells whether an online account keeps a task and does not take changes.
+fn isReadOnly(item tasks.Todo) bool {
+    readStore<bool>(fn(store tasks.TaskStore) bool capture(item) { store.IsReadOnly(item) })
+}
+
+/// Tells whether an online account keeps a task.
+fn isOnline(item tasks.Todo) bool {
+    readStore<bool>(fn(store tasks.TaskStore) bool capture(item) { store.IsOnline(item) })
+}
+
+/// Returns the task another one is a step of.
+fn parentOf(item tasks.Todo) Option<tasks.Todo> {
+    readStore<Option<tasks.Todo>>(fn(store tasks.TaskStore) Option<tasks.Todo> capture(item) { store.ParentOf(item) })
+}
+
+/// Tells whether a task is above another one.
+fn isAbove(ancestor u64, item u64) bool {
+    readStore<bool>(fn(store tasks.TaskStore) bool capture(ancestor, item) {
+        const above = store.Task(ancestor) else { return false }
+        const below = store.Task(item) else { return false }
+        store.IsAncestor(above, below)
+    })
+}
+
+/// Returns the title of a task, or a stand-in when it has none.
+fn shownTitle(item tasks.Todo, fallback String) String {
+    if item.Title != "" return text.Copy(item.Title)
+    text.Copy(fallback)
+}

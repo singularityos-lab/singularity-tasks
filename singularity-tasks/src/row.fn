@@ -1,0 +1,275 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import std.format
+import std.text
+import tasks
+import texts
+
+/// Where a dragged task lands on a row.
+enum DropPlace {
+    Before
+    Into
+    After
+}
+
+/// How a row shows its task: its depth, whether the list is a tree and whether the list is named.
+struct RowShape {
+    Depth i32
+    Tree bool
+    Context bool
+}
+
+/// A row of the task list.
+struct TaskRow {
+    Row sit.ListBoxRow
+    Key u64
+}
+
+fn dropPlaceFor(row sit.ListBoxRow, y f64) DropPlace {
+    const height = f64.From(row.GetHeight())
+    if height <= 0.0 return .After
+    if y < height * 0.3 return .Before
+    if y > height * 0.7 return .After
+    .Into
+}
+
+fn applyDropClass(row sit.ListBoxRow, name String) void {
+    const known = ["tasks-drop-before", "tasks-drop-into", "tasks-drop-after"]
+    var index usize = 0
+    while index < len(known) {
+        if text.Equal(known[index], name) { row.AddCssClass(known[index]) } else { row.RemoveCssClass(known[index]) }
+        index += 1
+    }
+}
+
+fn dropClass(place DropPlace) String {
+    match place {
+        Before: "tasks-drop-before"
+        Into: "tasks-drop-into"
+        After: "tasks-drop-after"
+    }
+}
+
+fn metaIcon(name String, tip String) sit.Image {
+    const icon = sit.NewImageFromIconName(name)
+    icon.SetPixelSize(12)
+    icon.AddCssClass("tasks-meta")
+    icon.SetTooltipText(tip)
+    icon
+}
+
+fn dueLabel(item tasks.Todo, due tasks.Moment, now tasks.Moment) sit.Label {
+    const label = sit.NewLabel(tasks.FormatDue(item, now))
+    label.AddCssClass("tasks-meta")
+    const key = due.DateKey()
+    const today = now.DateKey()
+    const overdue = !item.Completed && (key < today || (key == today && item.DueHasTime && due.Compare(now) < 0))
+    if overdue { label.AddCssClass("tasks-overdue") }
+    if !overdue && key == today && !item.Completed { label.AddCssClass("tasks-due-today") }
+    label
+}
+
+fn placeText(item tasks.Todo) String {
+    var place = ""
+    match listAt(item.ListId) {
+        Some(list): { place = text.Copy(list.Name) }
+        None: {}
+    }
+    const parent = parentOf(item) else { return place }
+    if place == "" return text.Copy(parent.Title)
+    i18n.Fill2(tasks.Tr("%s, in %s"), place, parent.Title)
+}
+
+fn rowMeta(item tasks.Todo, shape RowShape, now tasks.Moment) sit.Box {
+    const meta = sit.NewBox(.Horizontal, 10)
+    match item.Due {
+        Some(due): meta.Append(dueLabel(item, due, now))
+        None: {}
+    }
+    if item.Rrule != "" { meta.Append(metaIcon("media-playlist-repeat-symbolic", tasks.DescribeRepeat(item.Rrule))) }
+    const reminder = item.ReminderTime()
+    if reminder.IsSome() {
+        meta.Append(metaIcon("alarm-symbolic", i18n.Fill1(tasks.Tr("Reminder at %s"), tasks.FormatMoment(reminder, now))))
+    }
+    if texts.Trim(item.Notes) != "" { meta.Append(metaIcon("text-x-generic-symbolic", tasks.Tr("Has notes"))) }
+    if shape.Context {
+        const place = placeText(item)
+        if place != "" {
+            const label = sit.NewLabel(place)
+            label.AddCssClass("tasks-meta")
+            label.SetEllipsize(.End)
+            meta.Append(label)
+        }
+    }
+    item.Tags.Each(fn(index i32, tag String) void capture(meta) {
+        discard index
+        const chip = sit.NewLabel("#" + tag)
+        chip.AddCssClass("tasks-tag")
+        meta.Append(chip)
+    })
+    meta
+}
+
+fn appendProgress(box sit.Box, item tasks.Todo) void {
+    const progress = readStore<tasks.Progress>(fn(store tasks.TaskStore) tasks.Progress capture(item) { store.Progress(item) })
+    const ring = sinty.NewCircularProgress(20)
+    ring.SetFraction(if progress.Total > 0 { f64.From(progress.Done) / f64.From(progress.Total) } else { 0.0 })
+    ring.Widget.AddCssClass("tasks-progress")
+    const done = format.I32(progress.Done)
+    const total = format.I32(progress.Total)
+    ring.Widget.SetTooltipText(
+        i18n.Fill2(tasks.TrN("%d of %d subtask done", "%d of %d subtasks done", progress.Total), done, total)
+    )
+    box.Append(ring.Widget)
+    const count = sit.NewLabel(done + "/" + total)
+    count.AddCssClass("tasks-count")
+    count.SetValign(.Center)
+    box.Append(count)
+}
+
+fn levelName(level i32) String {
+    if level == 1 return "low"
+    if level == 2 return "medium"
+    "high"
+}
+
+fn appendPriority(box sit.Box, item tasks.Todo) void {
+    const level = tasks.PriorityValue(item.Priority)
+    if level == 0 return
+    const flag = sit.NewImageFromIconName("tasks-priority-symbolic")
+    flag.SetPixelSize(16)
+    flag.SetValign(.Center)
+    flag.AddCssClass("tasks-priority-" + levelName(level))
+    flag.SetTooltipText(i18n.Fill1(tasks.Tr("%s priority"), tasks.PriorityLabel(item.Priority)))
+    box.Append(flag)
+}
+
+fn appendExpander(box sit.Box, window TasksWindow, item tasks.Todo, parent bool) void {
+    if !parent {
+        const spacer = sit.NewBox(.Horizontal, 0)
+        spacer.SetSizeRequest(24, -1)
+        box.Append(spacer)
+        return
+    }
+    const expander = sit.NewButtonFromIconName(if item.Expanded { "pan-down-symbolic" } else { "pan-end-symbolic" })
+    expander.AddCssClass("flat")
+    expander.AddCssClass("circular")
+    expander.AddCssClass("tasks-expander")
+    expander.SetValign(.Center)
+    expander.SetTooltipText(if item.Expanded { tasks.Tr("Hide Subtasks") } else { tasks.Tr("Show Subtasks") })
+    const key = item.Key
+    discard expander.OnClicked(fn() void capture(window, key) { window.ToggleExpanded(key) })
+    box.Append(expander)
+}
+
+fn appendRowTexts(box sit.Box, item tasks.Todo, shape RowShape, now tasks.Moment) void {
+    const lines = sit.NewBox(.Vertical, 2)
+    lines.SetValign(.Center)
+    lines.SetHexpand(true)
+    const title = sit.NewLabel(shownTitle(item, tasks.Tr("Untitled Task")))
+    title.SetXalign(0.0)
+    title.SetEllipsize(.End)
+    title.AddCssClass("tasks-title")
+    if item.Title == "" { title.AddCssClass("dim-label") }
+    lines.Append(title)
+    const meta = rowMeta(item, shape, now)
+    if meta.GetFirstChild().IsSome() { lines.Append(meta) }
+    box.Append(lines)
+}
+
+/// Creates a row that shows a task, opens its menu and takes part in dragging.
+fn NewTaskRow(window TasksWindow, item tasks.Todo, shape RowShape, now tasks.Moment) TaskRow {
+    const row = sit.NewListBoxRow()
+    const key = item.Key
+    const shown = TaskRow { Row = row Key = key }
+    row.AddCssClass("tasks-row")
+    if item.Completed { row.AddCssClass("tasks-row-done") }
+    const box = sit.NewBox(.Horizontal, 10)
+    box.SetMarginStart(6 + shape.Depth * 26)
+    box.SetMarginEnd(8)
+    const parent = readStore<bool>(fn(store tasks.TaskStore) bool capture(item) { store.HasChildren(item) })
+    if shape.Tree { appendExpander(box, window, item, parent) }
+    const check = sit.NewCheckButton()
+    check.SetActive(item.Completed)
+    check.SetValign(.Center)
+    check.AddCssClass("tasks-check")
+    check.SetTooltipText(if item.Completed { tasks.Tr("Mark as Not Done") } else { tasks.Tr("Mark as Done") })
+    discard check.OnToggled(fn() void capture(window, check, key) {
+        const current = taskAt(key) else { return }
+        if check.GetActive() != current.Completed { window.SetDone(key, check.GetActive()) }
+    })
+    box.Append(check)
+    appendRowTexts(box, item, shape, now)
+    if parent { appendProgress(box, item) }
+    appendPriority(box, item)
+    if item.Trashed() {
+        const restore = sit.NewButtonFromIconName("edit-undo-symbolic")
+        restore.AddCssClass("flat")
+        restore.SetValign(.Center)
+        restore.SetTooltipText(tasks.Tr("Restore"))
+        discard restore.OnClicked(fn() void capture(window, key) { window.RestoreTask(key) })
+        box.Append(restore)
+        check.SetSensitive(false)
+    }
+    row.SetChild(sinty.WrapListRow(box).Widget)
+    sinty.SetListKey(row, item.Uid)
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.OnPressed(fn(presses i32, x f64, y f64) void capture(window, shown) {
+        discard presses
+        window.TaskMenu(shown, x, y)
+    })
+    row.AddController(click)
+    const press = sit.NewGestureLongPress()
+    discard press.OnPressed(fn(x f64, y f64) void capture(window, shown) { window.TaskMenu(shown, x, y) })
+    row.AddController(press)
+    if item.Trashed() return shown
+    attachRowDrag(row, key)
+    if shape.Tree { attachRowDrop(window, row, key) }
+    shown
+}
+
+fn attachRowDrag(row sit.ListBoxRow, key u64) void {
+    const drag = sit.NewDragSource()
+    drag.SetActions(sit.DragActionMove())
+    discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture(key) {
+        discard x
+        discard y
+        const item = taskAt(key) else { return .None }
+        .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(item.Uid)))
+    })
+    discard drag.OnDragBegin(fn(started sit.Drag) void capture(row) {
+        discard started
+        row.AddCssClass("tasks-dragging")
+    })
+    discard drag.OnDragEnd(fn(ended sit.Drag, moved bool) void capture(row) {
+        discard ended
+        discard moved
+        row.RemoveCssClass("tasks-dragging")
+    })
+    row.AddController(drag)
+    discard sinty.AttachDragLift(drag, .Some(row.AsWidget()))
+}
+
+fn attachRowDrop(window TasksWindow, row sit.ListBoxRow, key u64) void {
+    const drop = sit.NewDropTarget(sit.ContentTypeString(), sit.DragActionMove())
+    discard drop.OnMotion(fn(x f64, y f64) u32 capture(row) {
+        discard x
+        applyDropClass(row, dropClass(dropPlaceFor(row, y)))
+        sit.DragActionMove()
+    })
+    discard drop.OnLeave(fn() void capture(row) { applyDropClass(row, "") })
+    discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(window, row, key) {
+        discard x
+        applyDropClass(row, "")
+        if !value.Holds(sit.ContentTypeString()) return false
+        const uid = value.GetString()
+        const target = taskAt(key) else { return false }
+        if uid == target.Uid return false
+        window.DropTask(uid, key, dropPlaceFor(row, y))
+    })
+    row.AddController(drop)
+}

@@ -1,0 +1,47 @@
+package tasks
+
+import sinty.collections as col
+import std.text
+
+/// Tells whether two moments are the same second, or both missing.
+fn sameSecond(first Option<Moment>, second Option<Moment>) bool {
+    const left = first else { return second.IsNone() }
+    const right = second else { return false }
+    left.Unix() == right.Unix()
+}
+
+/// Tells whether two tasks hold the same things an online account can keep.
+fn SameTask(first Todo, second Todo) bool {
+    if first.Title != second.Title || first.Notes != second.Notes return false
+    if !sameSecond(first.Due, second.Due) || first.DueHasTime != second.DueHasTime return false
+    if PriorityValue(first.Priority) != PriorityValue(second.Priority) || first.TagsText() != second.TagsText() return false
+    if first.Completed != second.Completed || !sameSecond(first.CompletedAt, second.CompletedAt) return false
+    if first.Rrule != second.Rrule || first.ParentUid != second.ParentUid return false
+    first.ReminderMinutes == second.ReminderMinutes && sameSecond(first.ReminderAt, second.ReminderAt)
+}
+
+/// Copies what an online account keeps from one task to another.
+fn ApplyTask(from Todo, &to Todo) void {
+    to.Title = text.Copy(from.Title)
+    to.Notes = text.Copy(from.Notes)
+    to.Due = from.Due
+    to.DueHasTime = from.DueHasTime
+    to.Priority = from.Priority
+    to.Tags = col.CloneTexts(from.Tags)
+    to.Completed = from.Completed
+    to.CompletedAt = from.CompletedAt
+    to.Created = from.Created
+    to.Modified = from.Modified
+    to.Rrule = text.Copy(from.Rrule)
+    to.ParentUid = text.Copy(from.ParentUid)
+    to.ReminderMinutes = from.ReminderMinutes
+    to.ReminderAt = from.ReminderAt
+    to.Extra = col.CloneTexts(from.Extra)
+}
+
+/// Copies a task as the account knows it.
+fn SnapshotTask(item Todo) Todo {
+    var copied = NewTaskWith(item.Uid)
+    ApplyTask(item, &copied)
+    copied
+}

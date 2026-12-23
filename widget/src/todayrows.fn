@@ -1,0 +1,116 @@
+package taskswidget
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import std.text
+import tasks
+
+fn rowsCss() String {
+    ".overview-tasks {\n    border-radius: 20px;\n    background: alpha(@window_bg_color, 0.35);\n" +
+        "    border: 1px solid alpha(@window_fg_color, 0.08);\n" +
+        "    box-shadow: 0 1px 2px alpha(black, 0.18) inset, 0 1px 4px alpha(black, 0.12);\n" +
+        "    padding: 14px 14px 12px 14px;\n}\n" +
+        ".overview-tasks-count {\n    font-size: 12px;\n    font-feature-settings: \"tnum\";\n    opacity: 0.6;\n}\n" +
+        ".overview-tasks-row {\n    padding: 2px 4px;\n    border-radius: 8px;\n}\n" +
+        ".overview-tasks-row:hover {\n    background-color: alpha(@window_fg_color, 0.06);\n}\n" +
+        ".overview-tasks-row.done .overview-tasks-title {\n    text-decoration: line-through;\n    opacity: 0.55;\n}\n" +
+        ".overview-tasks-title {\n    padding: 0;\n    min-height: 0;\n}\n" +
+        ".overview-tasks-meta {\n    font-size: 11px;\n    opacity: 0.65;\n}\n" +
+        ".overview-tasks-meta.overdue {\n    color: @error_color;\n    opacity: 1;\n    font-weight: 600;\n}\n" +
+        ".overview-tasks-entry {\n    border-radius: 10px;\n    min-height: 30px;\n}\n"
+}
+
+@threadlocal
+var styled Option<sit.CssProvider> = .None
+
+/// Loads the look of the rows once.
+fn EnsureRowsCss() void {
+    if styled.With(fn(held Option<sit.CssProvider>) bool { held.IsSome() }) return
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(rowsCss())
+    styled.Edit(fn(&held Option<sit.CssProvider>) void capture(provider) { held = .Some(provider) })
+    const display = sit.DisplayGetDefault() else { return }
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+/// Creates a row that marks a task as done and opens it in Tasks.
+fn TaskRow(item tasks.Todo, now tasks.Moment) sit.WidgetRef {
+    const row = sit.NewBox(.Horizontal, 8)
+    row.AddCssClass("overview-tasks-row")
+    const check = sit.NewCheckButton()
+    check.SetValign(.Center)
+    check.SetTooltipText(tasks.Tr("Mark as Done"))
+    const done = text.Copy(item.Uid)
+    discard check.OnToggled(fn() void capture(check, row, $done) {
+        if !check.GetActive() return
+        check.SetSensitive(false)
+        row.AddCssClass("done")
+        CallApp("complete-task", .Some(sinty.VariantText(done)), fn() void capture(check, row) {
+            if !check.IsAlive() return
+            check.SetActive(false)
+            check.SetSensitive(true)
+            row.RemoveCssClass("done")
+        })
+    })
+    row.Append(check)
+
+    const open = sit.NewButton()
+    open.SetHasFrame(false)
+    open.SetHexpand(true)
+    open.AddCssClass("overview-tasks-title")
+    const lines = sit.NewBox(.Vertical, 0)
+    const title = sit.NewLabel(if item.Title != "" { text.Copy(item.Title) } else { tasks.Tr("Untitled Task") })
+    title.SetXalign(0.0)
+    title.SetEllipsize(.End)
+    lines.Append(title)
+    const overdue = isOverdue(item, now)
+    const when = dueText(item, now, overdue)
+    if when != "" {
+        const meta = sit.NewLabel(when)
+        meta.SetXalign(0.0)
+        meta.AddCssClass("overview-tasks-meta")
+        if overdue { meta.AddCssClass("overdue") }
+        lines.Append(meta)
+    }
+    open.SetChild(lines)
+    const shown = text.Copy(item.Uid)
+    discard open.OnClicked(fn() void capture($shown) { CallApp("show-task", .Some(sinty.VariantText(shown)), fn() void {}) })
+    row.Append(open)
+    row.AsWidget()
+}
+
+fn isOverdue(item tasks.Todo, now tasks.Moment) bool {
+    const due = item.Due else { return false }
+    due.DateKey() < now.DateKey() || (item.DueHasTime && due.Compare(now) < 0)
+}
+
+fn dueText(item tasks.Todo, now tasks.Moment, overdue bool) String {
+    if overdue return i18n.Fill1(tasks.Tr("Overdue, %s"), tasks.FormatDue(item, now))
+    const due = item.Due else { return "" }
+    if item.DueHasTime { tasks.FormatTime(due) } else { "" }
+}
+
+/// Asks Tasks to do something, starting it when needed; failed runs when it could not.
+fn CallApp(name String, parameter Option<sinty.Variant>, $failed fn() void) void {
+    const bus = sinty.SessionBus() else {
+        warnWidget("no session bus")
+        failed()
+        return
+    }
+    var values = sinty.NewVariantBuilder("av")
+    match parameter {
+        Some(value): values.Add(sinty.VariantBoxed(value))
+        None: {}
+    }
+    var platform = sinty.NewVariantBuilder("a{sv}")
+    const arguments = sinty.VariantTuple3(sinty.VariantText(name), values.End(), platform.End())
+    bus.CallWith("dev.sinty.tasks", "/dev/sinty/tasks", "org.freedesktop.Application", "ActivateAction", arguments, 0, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($failed) {
+            if reply.IsSome() return
+            warnWidget(problem)
+            failed()
+        })
+}
+
+fn warnWidget(message String) void { sit.Warning("", "tasks widget: " + message) }

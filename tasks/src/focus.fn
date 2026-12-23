@@ -1,0 +1,215 @@
+package tasks
+
+import reals
+import sinty.i18n as i18n
+import std.format
+import std.text
+
+/// What the focus timer counts.
+enum FocusPhase {
+    Idle
+    Focus
+    Break
+}
+
+/// Returns the number a phase is stored as.
+fn FocusPhaseValue(phase FocusPhase) i32 {
+    match phase {
+        Idle: 0
+        Focus: 1
+        Break: 2
+    }
+}
+
+/// Returns the phase of a number.
+fn FocusPhaseOf(value i32) FocusPhase {
+    if value == 1 return .Focus
+    if value == 2 return .Break
+    .Idle
+}
+
+/// A phase that ended, the task it was for and how long the person focused.
+struct FocusEvent {
+    Finished FocusPhase
+    TaskUid String
+    Seconds i64
+}
+
+/// Counts focus and breaks for a task; the phases that ended are taken with TakeEvent.
+struct FocusTimer {
+    Phase FocusPhase
+    TaskUid String
+    Paused bool
+    FocusLength i32
+    BreakLength i32
+    PhaseStart i64
+    PausedAt i64
+    PausedTotal i64
+    Length i32
+    first Option<FocusEvent>
+    second Option<FocusEvent>
+
+    /// Returns a separate timer in the same state, without the phases that wait to be taken.
+    fn Copy(self) FocusTimer {
+        FocusTimer {
+            Phase = self.Phase
+            TaskUid = text.Copy(self.TaskUid)
+            Paused = self.Paused
+            FocusLength = self.FocusLength
+            BreakLength = self.BreakLength
+            PhaseStart = self.PhaseStart
+            PausedAt = self.PausedAt
+            PausedTotal = self.PausedTotal
+            Length = self.Length
+            first = .None
+            second = .None
+        }
+    }
+
+    /// Tells whether the timer counts anything.
+    fn Running(self) bool { self.Phase != .Idle }
+
+    /// Starts focusing on a task.
+    fn Start(&self, uid String, now i64) void {
+        self.TaskUid = text.Copy(uid)
+        self.begin(.Focus, now)
+    }
+
+    /// Follows a task that got a new uid.
+    fn Retarget(&self, oldUid String, newUid String) void {
+        if text.Equal(self.TaskUid, oldUid) { self.TaskUid = text.Copy(newUid) }
+    }
+
+    fn begin(&self, phase FocusPhase, now i64) void {
+        self.Phase = phase
+        self.PhaseStart = now
+        self.Paused = false
+        self.PausedTotal = 0
+        self.Length = if phase == .Focus { self.FocusLength } else { self.BreakLength }
+    }
+
+    /// Returns the seconds counted in this phase.
+    fn Elapsed(self, now i64) i64 {
+        if self.Phase == .Idle return 0
+        const end = if self.Paused { self.PausedAt } else { now }
+        const elapsed = end - self.PhaseStart - self.PausedTotal
+        if elapsed < 0 return 0
+        elapsed
+    }
+
+    /// Returns the seconds left in this phase.
+    fn Remaining(self, now i64) i32 {
+        if self.Phase == .Idle return 0
+        const left = i32.From(i64.From(self.Length) - self.Elapsed(now)) else { return 0 }
+        if left < 0 return 0
+        left
+    }
+
+    /// Returns how much of this phase went by, from 0 to 1.
+    fn Fraction(self, now i64) f64 {
+        if self.Phase == .Idle || self.Length <= 0 return 0.0
+        const fraction = reals.Of(self.Elapsed(now)) / f64.From(self.Length)
+        if fraction > 1.0 return 1.0
+        fraction
+    }
+
+    /// Stops counting for a while.
+    fn Pause(&self, now i64) void {
+        if self.Phase == .Idle || self.Paused return
+        self.Paused = true
+        self.PausedAt = now
+    }
+
+    /// Counts again after a pause.
+    fn Resume(&self, now i64) void {
+        if !self.Paused return
+        const paused = now - self.PausedAt
+        self.PausedTotal += paused
+        self.Paused = false
+    }
+
+    fn finish(&self, finished FocusPhase, uid String, seconds i64) void {
+        const event = FocusEvent { Finished = finished TaskUid = text.Copy(uid) Seconds = seconds }
+        if self.first.IsNone() {
+            self.first = .Some(event)
+            return
+        }
+        self.second = .Some(event)
+    }
+
+    /// Takes the oldest phase that ended and was not taken yet.
+    fn TakeEvent(&self) Option<FocusEvent> {
+        const later = replace self.second with .None
+        replace self.first with later
+    }
+
+    /// Ends the timer and returns the seconds focused in this phase.
+    fn Stop(&self, now i64) i64 {
+        var focused i64 = 0
+        if self.Phase == .Focus {
+            focused = self.Elapsed(now)
+            if focused > i64.From(self.Length) { focused = i64.From(self.Length) }
+        }
+        self.Phase = .Idle
+        self.Paused = false
+        const uid = replace self.TaskUid with ""
+        if focused > 0 { self.finish(.Idle, uid, focused) }
+        focused
+    }
+
+    /// Goes on to the next phase when this one is over.
+    fn Tick(&self, now i64) void {
+        if self.Phase == .Idle || self.Paused || self.Remaining(now) > 0 return
+        const uid = text.Copy(self.TaskUid)
+        if self.Phase == .Focus {
+            const focused = i64.From(self.Length)
+            const over = self.Elapsed(now) - focused
+            self.begin(.Break, now - over)
+            self.finish(.Focus, uid, focused)
+            self.Tick(now)
+            return
+        }
+        self.Phase = .Idle
+        self.TaskUid = ""
+        self.finish(.Break, uid, 0)
+    }
+}
+
+/// Creates an idle timer with 25 minutes of focus and 5 of break.
+fn NewFocusTimer() FocusTimer {
+    FocusTimer {
+        Phase = .Idle
+        TaskUid = ""
+        Paused = false
+        FocusLength = 1500
+        BreakLength = 300
+        PhaseStart = 0
+        PausedAt = 0
+        PausedTotal = 0
+        Length = 0
+        first = .None
+        second = .None
+    }
+}
+
+/// Writes seconds as a clock.
+fn FocusClock(seconds i32) String {
+    const left = if seconds > 0 { i64.From(seconds) } else { i64.From(0) }
+    if left >= 3600 return format.I64(left / 3600) + ":" + padded((left / 60) % 60) + ":" + padded(left % 60)
+    padded(left / 60) + ":" + padded(left % 60)
+}
+
+fn countedUnits(singular String, plural String, count i64) String {
+    const number = i32.From(count) else { return "" }
+    countedText(TrN(singular, plural, number), number)
+}
+
+/// Writes the time spent on a task for people.
+fn FocusSpent(seconds i64) String {
+    const minutes = seconds / 60
+    if minutes < 1 return countedUnits("%d second", "%d seconds", seconds)
+    if minutes < 60 return countedUnits("%d minute", "%d minutes", minutes)
+    const hours = countedUnits("%d hour", "%d hours", minutes / 60)
+    if minutes % 60 == 0 return hours
+    i18n.Fill2(Tr("%s %s"), hours, countedUnits("%d minute", "%d minutes", minutes % 60))
+}

@@ -1,0 +1,169 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import tasks
+import texts
+
+struct tasksState implements sinty.AppState<tasksState>, sinty.StartupBootable<tasksState>, sinty.Migratable<tasksState> {
+    ready bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        self.ready = true
+        startTasks(host)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        tasksCommandLine(arguments, directory)
+    }
+
+    fn HasSearch(self) bool { true }
+
+    fn Search(&self, call sinty.SearchCall) void { answerSearch(call) }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<tasksState> {
+        var plan = sinty.NewStartupPlan<tasksState>(.Structured)
+        plan.Version = "tasks-1"
+        if request.Kind.Id() == "service" {
+            var ready = sinty.MainTask<tasksState>("ready", .Prepare,
+                fn(&state tasksState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                    discard context
+                    .Ok
+                })
+            ready.Reaches(.ShellReady)
+            ready.Reaches(.ContentReady)
+            ready.Reaches(.Interactive)
+            plan.Add($ready)
+            return plan
+        }
+        var window = sinty.MainTask<tasksState>("window", .Shell,
+            fn(&state tasksState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                showWindow()
+                match openTasksWindow() {
+                    Some(open): context.SetWindow(.Some(open.Shell.Window))
+                    None: {}
+                }
+                .Ok
+            })
+        window.Reaches(.ShellReady)
+        if request.Kind.Id() != "open" {
+            window.Reaches(.ContentReady)
+            window.Reaches(.Interactive)
+            plan.Add($window)
+            return plan
+        }
+        plan.Add($window)
+        const files = request.Files()
+        var opened = sinty.MainTask<tasksState>("open-file", .Content,
+            fn(&state tasksState, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard context
+                importFiles(files)
+                .Ok
+            })
+        opened.DependsOn("window")
+        opened.Reaches(.ContentReady)
+        opened.Reaches(.Interactive)
+        plan.Add($opened)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        showWindow()
+        if request.Kind.Id() == "open" { importFiles(request.Files()) }
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.AddEntry("show-completed", sinty.VariantBool(showsCompleted()))
+        model.AddEntry("focus", savedFocus())
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        match model.Lookup("show-completed") {
+            Some(shown): { if shown.Is("b") && shown.Bool() != showsCompleted() { setShowCompleted(shown.Bool()) } }
+            None: {}
+        }
+        match model.Lookup("focus") {
+            Some(timer): restoreFocus(timer)
+            None: {}
+        }
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String { if isTasksWindow(window) { "tasks" } else { "" } }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        match openTasksWindow() {
+            Some(open): open.SaveMigration()
+            None: {
+                var empty = sinty.NewVariantBuilder("a{sv}")
+                empty.End()
+            }
+        }
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "tasks" return .None
+        const host = hostNow() else { return .None }
+        match openTasksWindow() {
+            Some(old): {
+                forgetTasksWindow()
+                old.Shell.Window.Destroy()
+            }
+            None: {}
+        }
+        const window = NewTasksWindow(host)
+        window.RestoreMigration(data)
+        .Some(window.Shell.Window)
+    }
+
+    fn ReleaseWindow(&self, window sit.Window) void {
+        if isTasksWindow(window) { forgetTasksWindow() }
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        if code == windowCode() return
+        const found = item else { return }
+        if code == tasksBusCode() {
+            answerTasksBus(sinty.CallOf($found))
+            return
+        }
+        if code == collabTaskCode() {
+            answerCollabTask(sinty.CallOf($found))
+            return
+        }
+        if code == collabListCode() { answerCollabList(sinty.CallOf($found)) }
+    }
+
+    fn Shutdown(&self) void { endTasks() }
+
+    fn MovedAway(&self) void {}
+
+    fn ShowStartupError(&self, $window Option<sit.Window>, $entry sinty.StartupTask, $error sinty.StartupError) void {
+        discard entry
+        const application = sinty.DefaultApplication() else { return }
+        sinty.ShowStartupErrorDialog(application, window, error)
+    }
+}
+
+fn sameWidget(left sit.Widget, right sit.Widget) bool {
+    const first = left.Id()
+    const second = right.Id()
+    first.Slot == second.Slot && first.Generation == second.Generation
+}
+
+fn isTasksWindow(window sit.Window) bool {
+    const open = openTasksWindow() else { return false }
+    sameWidget(open.Shell.Window, window)
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-tasks", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<tasksState>("dev.sinty.tasks", "singularity-tasks", tasks.Tr("Tasks"), true, args, fn(host sinty.AppHost) tasksState {
+        discard host
+        tasksState { ready = false }
+    })
+}

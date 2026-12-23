@@ -1,0 +1,1930 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as num
+import sinty.services as services
+import sit
+import std.format
+import std.text
+import tasks
+import texts
+
+fn todayView() String { "today" }
+
+fn upcomingView() String { "upcoming" }
+
+fn trashView() String { "trash" }
+
+struct viewRow {
+    Id String
+    Row sinty.SidebarRow
+}
+
+struct windowState {
+    section String
+    query String
+    refresh u32
+    parsed Option<tasks.QuickEntry>
+    skip tasks.QuickOptions
+    detail Option<TaskDetail>
+    rows col.Vec<TaskRow>
+    views col.Vec<viewRow>
+}
+
+fn everything() tasks.QuickOptions {
+    tasks.QuickOptions { Dates = true Repeats = true Priorities = true IgnoredTags = col.NewVec<String>() }
+}
+
+fn newWindowState() windowState {
+    windowState {
+        section = ""
+        query = ""
+        refresh = 0
+        parsed = .None
+        skip = everything()
+        detail = .None
+        rows = col.NewVec<TaskRow>()
+        views = col.NewVec<viewRow>()
+    }
+}
+
+@threadlocal
+var shown windowState = newWindowState()
+
+@threadlocal
+var tasksWindow Option<TasksWindow> = .None
+
+fn currentView() String { shown.With(fn(state windowState) String { text.Copy(state.section) }) }
+
+fn currentQuery() String { shown.With(fn(state windowState) String { text.Copy(state.query) }) }
+
+fn setQuery(query String) void { shown.Edit(fn(&state windowState) void capture(query) { state.query = text.Copy(query) }) }
+
+fn setView(section String) void { shown.Edit(fn(&state windowState) void capture(section) { state.section = text.Copy(section) }) }
+
+fn openDetail() Option<TaskDetail> { shown.With(fn(state windowState) Option<TaskDetail> { state.detail }) }
+
+fn setDetail(detail Option<TaskDetail>) void { shown.Edit(fn(&state windowState) void capture(detail) { state.detail = detail }) }
+
+fn isDetail(key u64) bool {
+    const detail = openDetail() else { return false }
+    detail.Key == key
+}
+
+fn isListView() bool { text.StartsWith(currentView(), "list:") }
+
+fn viewListId() String {
+    const section = currentView()
+    if !text.StartsWith(section, "list:") return ""
+    texts.Slice(section, 5, text.ByteLen(section))
+}
+
+fn currentList() Option<tasks.TaskList> {
+    if !isListView() return .None
+    listAt(viewListId())
+}
+
+fn targetList() tasks.TaskList {
+    match currentList() {
+        Some(list): { if !list.ReadOnly return list }
+        None: {}
+    }
+    match listAt(lastList()) {
+        Some(list): { if !list.ReadOnly return list }
+        None: {}
+    }
+    editStore<tasks.TaskList>(fn(&store tasks.TaskStore) tasks.TaskList { store.EnsureList() })
+}
+
+/// The window of the app, or nothing before it is built.
+fn openTasksWindow() Option<TasksWindow> { tasksWindow.With(fn(window Option<TasksWindow>) Option<TasksWindow> { window }) }
+
+/// Forgets the window once it is gone.
+fn forgetTasksWindow() void {
+    cancelRefresh()
+    tasksWindow.Edit(fn(&window Option<TasksWindow>) void { window = .None })
+    shown.Edit(fn(&state windowState) void { state = newWindowState() })
+}
+
+fn cancelRefresh() void {
+    const waiting = shown.Edit(fn(&state windowState) u32 {
+        const id = state.refresh
+        state.refresh = 0
+        id
+    })
+    if waiting != 0 { discard sit.RemoveSource(waiting) }
+}
+
+fn runRefresh() void {
+    shown.Edit(fn(&state windowState) void { state.refresh = 0 })
+    const window = openTasksWindow() else { return }
+    window.Refresh()
+}
+
+fn queueRefresh() void {
+    if shown.With(fn(state windowState) bool { state.refresh != 0 }) return
+    const id = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        runRefresh()
+        false
+    })
+    shown.Edit(fn(&state windowState) void capture(id) { state.refresh = id })
+}
+
+fn laterRefresh() void {
+    cancelRefresh()
+    const id = sit.AddTimeout(sit.PriorityDefault(), 400, fn() bool {
+        runRefresh()
+        false
+    })
+    shown.Edit(fn(&state windowState) void capture(id) { state.refresh = id })
+}
+
+fn changedNow() void {
+    scheduleSave()
+    NotifyStore()
+}
+
+/// The main window: the lists, the tasks of one section and the panel of a task.
+struct TasksWindow {
+    Shell sinty.AppWindow
+    sidebar sinty.AppSidebar
+    stack sit.Stack
+    body sit.Stack
+    list sit.ListBox
+    animator sinty.ListAnimator
+    scroll sit.ScrolledWindow
+    empty sinty.StatusPage
+    heading sit.Label
+    subtitle sit.Label
+    statusBox sit.Box
+    statusLabel sit.Label
+    statusButton sit.Button
+    entry sit.Entry
+    previewRevealer sit.Revealer
+    preview sinty.ChipBar
+    focusBar FocusBar
+    pane sinty.DetailPane
+    panel sit.ScrolledWindow
+    search sinty.SearchBubble
+    addBubble sit.Button
+    moreBubble sit.Button
+    emptyTrashBubble sit.Button
+
+    fn handle(self) TasksWindow {
+        TasksWindow {
+            Shell = self.Shell
+            sidebar = self.sidebar
+            stack = self.stack
+            body = self.body
+            list = self.list
+            animator = self.animator
+            scroll = self.scroll
+            empty = self.empty
+            heading = self.heading
+            subtitle = self.subtitle
+            statusBox = self.statusBox
+            statusLabel = self.statusLabel
+            statusButton = self.statusButton
+            entry = self.entry
+            previewRevealer = self.previewRevealer
+            preview = self.preview
+            focusBar = self.focusBar
+            pane = self.pane
+            panel = self.panel
+            search = self.search
+            addBubble = self.addBubble
+            moreBubble = self.moreBubble
+            emptyTrashBubble = self.emptyTrashBubble
+        }
+    }
+
+    fn onMain(self) bool { self.stack.GetVisibleChildName() == "main" }
+
+    fn selected(self) Option<TaskRow> {
+        const row = self.list.GetSelectedRow() else { return .None }
+        self.rowOf(row)
+    }
+
+    fn rowOf(self, row sit.ListBoxRow) Option<TaskRow> {
+        var found Option<TaskRow> = .None
+        shown.With(fn(state windowState) void capture(row, &found) {
+            state.rows.Each(fn(index i32, each TaskRow) void capture(row, &found) {
+                discard index
+                if sameWidget(each.Row, row) { found = .Some(each) }
+            })
+        })
+        found
+    }
+
+    /// Shows a section: today, upcoming, trash or a list.
+    fn SelectView(self, id String) void {
+        setView(id)
+        rememberView(id, viewListId())
+        if currentQuery() != "" { self.search.Clear() }
+        self.Refresh()
+        if isListView() { discard self.entry.GrabFocus() }
+    }
+
+    /// Writes what another device needs to show the same window.
+    fn SaveMigration(self) sinty.Variant {
+        const uid = if self.pane.RevealPanel() { detailUid() } else { "" }
+        var data = sinty.NewVariantBuilder("a{sv}")
+        data.AddEntry("view", sinty.VariantText(currentView()))
+        data.AddEntry("query", sinty.VariantText(self.search.Text()))
+        data.AddEntry("task", sinty.VariantText(uid))
+        data.AddEntry("skip", savedSkip())
+        data.End()
+    }
+
+    /// Shows what another device showed.
+    fn RestoreMigration(self, data sinty.Variant) void {
+        const wanted = data.LookupText("view", currentView())
+        if knownView(wanted) {
+            setView(wanted)
+            rememberView(wanted, viewListId())
+        }
+        const query = data.LookupText("query", "")
+        self.search.SetText(query)
+        setQuery(texts.Trim(query))
+        self.Refresh()
+        match data.Lookup("skip") {
+            Some(skip): restoreSkip(skip)
+            None: {}
+        }
+        const uid = data.LookupText("task", "")
+        if uid == "" return
+        const item = taskByUid(uid) else { return }
+        self.ShowTask(item.Key)
+    }
+
+    /// Builds the sidebar and the rows again.
+    fn Refresh(self) void {
+        cancelRefresh()
+        const nothing = readStore<bool>(fn(store tasks.TaskStore) bool { store.Lists.Len() == 0 && store.Tasks.Len() == 0 })
+        self.stack.SetVisibleChildName(if nothing { "welcome" } else { "main" })
+        self.Shell.SetSidebarVisible(!nothing)
+        if !nothing && !knownView(currentView()) {
+            setView(readStore<String>(fn(store tasks.TaskStore) String {
+                if store.Lists.Len() == 0 return todayView()
+                "list:" + col.At(store.Lists, 0).Id
+            }))
+        }
+        self.rebuildSidebar()
+        const window = self.handle()
+        self.animator.Rebuild(fn() void capture(window) { window.rebuildList() })
+        self.syncBubbles()
+        const detail = openDetail() else { return }
+        if taskAt(detail.Key).IsNone() { self.CloseDetail() }
+    }
+
+    fn rebuildSidebar(self) void {
+        const content = self.sidebar.Content
+        sinty.ClearBox(content)
+        shown.Edit(fn(&state windowState) void { state.views = col.NewVec<viewRow>() })
+        const now = tasks.NowLocal()
+        const today = readStore<i32>(fn(store tasks.TaskStore) i32 capture(now) { store.Today(now).Len() })
+        const upcoming = readStore<i32>(fn(store tasks.TaskStore) i32 capture(now) { store.Upcoming(now).Len() })
+        discard self.addViewRow(todayView(), "x-office-calendar-symbolic", tasks.Tr("Today"), today)
+        discard self.addViewRow(upcomingView(), "alarm-symbolic", tasks.Tr("Upcoming"), upcoming)
+        content.Append(sinty.NewSidebarSectionLabel(tasks.Tr("Lists")))
+        const lists = everyList()
+        var index = 0
+        while index < lists.Len() {
+            const list = col.At(lists, index)
+            index += 1
+            if !list.Online() { self.addListRow(list) }
+        }
+        const window = self.handle()
+        const add = sinty.NewSidebarRow("list-add-symbolic", tasks.Tr("New List"))
+        add.Button.AddCssClass("tasks-new-list")
+        discard add.Button.OnClicked(fn() void capture(window) { window.NewList() })
+        content.Append(add.Button)
+        var group = ""
+        index = 0
+        while index < lists.Len() {
+            const list = col.At(lists, index)
+            index += 1
+            if !list.Online() { continue }
+            if !text.Equal(list.AccountId, group) {
+                group = text.Copy(list.AccountId)
+                content.Append(sinty.NewSidebarSectionLabel(list.AccountName))
+            }
+            self.addListRow(list)
+        }
+        const spacer = sit.NewBox(.Vertical, 0)
+        spacer.SetVexpand(true)
+        content.Append(spacer)
+        const trashed = readStore<i32>(fn(store tasks.TaskStore) i32 { store.CountTrashed() })
+        discard self.addViewRow(trashView(), "user-trash-symbolic", tasks.Tr("Trash"), trashed)
+        shown.With(fn(state windowState) void {
+            state.views.Each(fn(at i32, each viewRow) void capture(state) {
+                discard at
+                each.Row.SetActive(state.query == "" && text.Equal(each.Id, state.section))
+            })
+        })
+    }
+
+    fn addViewRow(self, id String, icon String, label String, count i32) sinty.SidebarRow {
+        const row = sinty.NewSidebarRow(icon, label)
+        if count > 0 {
+            const badge = sit.NewLabel(format.I32(count))
+            badge.AddCssClass("tasks-count")
+            row.AddSuffix(badge)
+        }
+        const window = self.handle()
+        const target = text.Copy(id)
+        discard row.Button.OnClicked(fn() void capture(window, $target) { window.SelectView(target) })
+        shown.Edit(fn(&state windowState) void capture(id, row) { state.views.Push(viewRow { Id = text.Copy(id) Row = row }) })
+        self.sidebar.Content.Append(row.Button)
+        row
+    }
+
+    fn addListRow(self, list tasks.TaskList) void {
+        const open = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { store.CountOpen(list.Id) })
+        const row = self.addViewRow("list:" + list.Id, list.IconName, list.Name, open)
+        if list.Online() {
+            if list.Status != "" {
+                const warning = sit.NewImageFromIconName(if list.Offline { "network-offline-symbolic" } else { "dialog-warning-symbolic" })
+                warning.SetPixelSize(16)
+                warning.AddCssClass("dim-label")
+                row.AddSuffix(warning)
+            }
+            row.Button.SetTooltipText(if list.Status != "" { list.AccountName + "\n" + list.Status } else { text.Copy(list.AccountName) })
+        }
+        self.attachListDrop(row.Button, list)
+        const window = self.handle()
+        const button = row.Button
+        const id = text.Copy(list.Id)
+        const click = sit.NewGestureClick()
+        click.SetButton(3)
+        discard click.OnPressed(fn(presses i32, x f64, y f64) void capture(window, button, $id) {
+            discard presses
+            const target = listAt(id) else { return }
+            window.listMenu(button.AsWidget(), target, x, y)
+        })
+        button.AddController(click)
+    }
+
+    fn attachListDrop(self, button sit.Button, list tasks.TaskList) void {
+        const window = self.handle()
+        const readOnly = list.ReadOnly
+        const drop = sit.NewDropTarget(sit.ContentTypeString(), sit.DragActionMove())
+        discard drop.OnEnter(fn(x f64, y f64) u32 capture(button, readOnly) {
+            discard x
+            discard y
+            if readOnly return sit.DragActionNone()
+            button.AddCssClass("tasks-drop-list")
+            sit.DragActionMove()
+        })
+        discard drop.OnLeave(fn() void capture(button) { button.RemoveCssClass("tasks-drop-list") })
+        const id = text.Copy(list.Id)
+        discard drop.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(window, button, $id) {
+            discard x
+            discard y
+            button.RemoveCssClass("tasks-drop-list")
+            if !value.Holds(sit.ContentTypeString()) return false
+            const item = taskByUid(value.GetString()) else { return false }
+            const target = listAt(id) else { return false }
+            if item.Trashed() || target.ReadOnly || isReadOnly(item) return false
+            window.MoveToList(item.Key, id)
+            true
+        })
+        button.AddController(drop)
+    }
+
+    fn rebuildList(self) void {
+        const keep = self.selected()
+        const place = self.scroll.GetVadjustment().GetValue()
+        self.list.RemoveAll()
+        shown.Edit(fn(&state windowState) void { state.rows = col.NewVec<TaskRow>() })
+        const now = tasks.NowLocal()
+        const page = listPage(now)
+        self.heading.SetLabel(page.Heading)
+        self.subtitle.SetLabel(page.Subtitle)
+        self.subtitle.SetVisible(page.Subtitle != "")
+        const searching = currentQuery() != ""
+        const list = if searching { Option<tasks.TaskList>.None } else { currentList() }
+        const locked = readOnlyList(list)
+        self.entry.SetVisible(!searching && currentView() != trashView() && !locked)
+        self.updateStatus(list)
+        const window = self.handle()
+        var chosen Option<TaskRow> = .None
+        page.Items.Each(fn(index i32, item tasks.Todo) void capture(window, page, now, keep, &chosen) {
+            const depth = if page.Tree { col.IntAt(page.Depths, index) } else { 0 }
+            const row = NewTaskRow(window, item, RowShape { Depth = depth Tree = page.Tree Context = !page.Tree }, now)
+            window.list.Append(row.Row)
+            shown.Edit(fn(&state windowState) void capture(row) { state.rows.Push(row) })
+            match keep {
+                Some(old): { if old.Key == item.Key { chosen = .Some(row) } }
+                None: {}
+            }
+        })
+        if page.Items.Len() == 0 {
+            self.fillEmpty()
+        } else {
+            self.body.SetVisibleChildName("list")
+            match self.body.GetChildByName("none") {
+                Some(stale): self.body.Remove(stale)
+                None: {}
+            }
+        }
+        match chosen {
+            Some(row): self.list.SelectRow(row.Row)
+            None: {}
+        }
+        const scroll = self.scroll
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(scroll, place) {
+            scroll.GetVadjustment().SetValue(place)
+            false
+        })
+    }
+
+    fn updateStatus(self, found Option<tasks.TaskList>) void {
+        match found {
+            Some(list): self.showStatus(list)
+            None: {
+                self.statusLabel.SetLabel("")
+                self.statusBox.SetVisible(false)
+            }
+        }
+    }
+
+    fn showStatus(self, list tasks.TaskList) void {
+        self.statusBox.SetVisible(list.Online())
+        if !list.Online() {
+            self.statusLabel.SetLabel("")
+            return
+        }
+        var state = text.Copy(list.Status)
+        if list.ReadOnly {
+            state = if state != "" { i18n.Fill1(tasks.Tr("Read only, %s"), list.Status) } else { tasks.Tr("Read only") }
+        }
+        if state == "" { state = i18n.Fill1(tasks.Tr("Synced with %s"), list.AccountName) }
+        self.statusLabel.SetLabel(state)
+        self.statusLabel.SetTooltipText(state)
+        const syncing = isSyncing(list.Id)
+        const idle = if syncing { tasks.Tr("Syncing…") } else { tasks.Tr("Sync Now") }
+        self.statusButton.SetLabel(if list.Attention { tasks.Tr("Open Settings") } else { idle })
+        self.statusButton.SetSensitive(list.Attention || !syncing)
+    }
+
+    fn openAccounts(self) void {
+        match sinty.OpenShellSettings("accounts") {
+            Ok: {}
+            Err(problem): self.ShowError(tasks.Tr("Settings Are Not Available"), problem)
+        }
+    }
+
+    fn fillEmpty(self) void {
+        const window = self.handle()
+        if currentQuery() != "" {
+            self.empty.SetIconName("system-search")
+            self.empty.SetTitle(tasks.Tr("No Matching Tasks"))
+            self.empty.SetDescription(tasks.Tr("Search by word or #tag."))
+            const clear = sit.NewButtonWithLabel(tasks.Tr("Clear Search"))
+            clear.AddCssClass("pill")
+            clear.AddCssClass("suggested-action")
+            clear.SetHalign(.Center)
+            discard clear.OnClicked(fn() void capture(window) { window.search.Clear() })
+            self.empty.SetChild(.Some(clear.AsWidget()))
+            self.body.SetVisibleChildName("empty")
+            return
+        }
+        match self.body.GetChildByName("none") {
+            Some(old): self.body.Remove(old)
+            None: {}
+        }
+        const page = self.emptyPage()
+        discard self.body.AddNamed(page.Root, "none")
+        self.body.SetVisibleChildName("none")
+    }
+
+    fn addNewTaskAction(self, page sinty.WelcomePage, description String) void {
+        const window = self.handle()
+        page.AddAction("document-new", tasks.Tr("New Task"), description, fn() void capture(window) { window.FocusAdd() })
+    }
+
+    fn addViewAction(self, page sinty.WelcomePage, label String, description String, section String) void {
+        const window = self.handle()
+        const target = text.Copy(section)
+        page.AddAction("x-office-calendar", label, description, fn() void capture(window, $target) { window.SelectView(target) })
+    }
+
+    fn emptyPage(self) sinty.WelcomePage {
+        const window = self.handle()
+        const section = currentView()
+        if section == todayView() {
+            const page = sinty.NewWelcomePage("dev.sinty.tasks", tasks.Tr("Nothing Due Today"), "")
+            page.SetSection(true)
+            self.addNewTaskAction(page, tasks.Tr("Write it down, with a date such as today or friday"))
+            self.addViewAction(page, tasks.Tr("Upcoming"), tasks.Tr("Tasks with a due date after today"), upcomingView())
+            return page
+        }
+        if section == upcomingView() {
+            const page = sinty.NewWelcomePage("dev.sinty.tasks", tasks.Tr("Nothing Coming Up"), tasks.Tr("Nothing upcoming."))
+            page.SetSection(true)
+            self.addNewTaskAction(page, tasks.Tr("Write it down, with a date such as tomorrow or next week"))
+            self.addViewAction(page, tasks.Tr("Today"), tasks.Tr("Tasks due today or earlier"), todayView())
+            return page
+        }
+        if section == trashView() {
+            const page = sinty.NewWelcomePage("user-trash", tasks.Tr("Trash Is Empty"), "")
+            page.SetSection(true)
+            self.addViewAction(page, tasks.Tr("Today"), tasks.Tr("Tasks due today or earlier"), todayView())
+            return page
+        }
+        const id = viewListId()
+        const hidden = readStore<bool>(fn(store tasks.TaskStore) bool capture(id) { doneIn(store, id) > 0 })
+        if hidden {
+            const page = sinty.NewWelcomePage("dev.sinty.tasks", tasks.Tr("All Done"), "")
+            page.SetSection(true)
+            page.AddAction("text-x-generic", tasks.Tr("Show Done Tasks"), tasks.Tr("See what you finished in this list"), fn() void {
+                toggleShowCompleted()
+            })
+            self.addNewTaskAction(page, tasks.Tr("Add another one to this list"))
+            return page
+        }
+        const page = sinty.NewWelcomePage("dev.sinty.tasks", tasks.Tr("No Tasks"), "")
+        page.SetSection(true)
+        self.addNewTaskAction(page, tasks.Tr("Write it down, with a date such as today or friday"))
+        page.AddAction("text-calendar", tasks.Tr("Import"), tasks.Tr("Tasks from an iCalendar file of another app"), fn() void capture(window) {
+            window.ImportFile()
+        })
+        page
+    }
+
+    fn syncBubbles(self) void {
+        const main = self.onMain()
+        const plain = currentQuery() == ""
+        const trash = currentView() == trashView()
+        const trashed = readStore<i32>(fn(store tasks.TaskStore) i32 { store.CountTrashed() })
+        self.search.Root.SetVisible(main)
+        self.addBubble.SetVisible(main && !trash)
+        self.moreBubble.SetVisible(main && isListView() && plain)
+        self.emptyTrashBubble.SetVisible(main && trash && plain && trashed > 0)
+        self.syncActions()
+    }
+
+    fn syncActions(self) void {
+        const main = self.onMain()
+        const list = currentList()
+        const hasList = list.IsSome()
+        const localList = match list {
+            Some(found): !found.Online()
+            None: false
+        }
+        var online = false
+        everyList().Each(fn(index i32, each tasks.TaskList) void capture(&online) {
+            discard index
+            if each.Online() { online = true }
+        })
+        var live = false
+        var writable = false
+        match self.selected() {
+            Some(row): {
+                match taskAt(row.Key) {
+                    Some(item): {
+                        live = !item.Trashed()
+                        writable = live && !isReadOnly(item)
+                    }
+                    None: {}
+                }
+            }
+            None: {}
+        }
+        const trashed = readStore<i32>(fn(store tasks.TaskStore) i32 { store.CountTrashed() })
+        const shell = self.Shell
+        shell.EnableCommand("find", main)
+        shell.EnableCommand("export-list", hasList)
+        shell.EnableCommand("export-all", listCount() > 0)
+        shell.EnableCommand("rename-list", localList)
+        shell.EnableCommand("delete-list", localList)
+        shell.EnableCommand("sync-now", online)
+        shell.EnableCommand("clear-completed", hasList)
+        shell.EnableCommand("delete-task", main && writable)
+        shell.EnableCommand("focus-task", main && (live || (openDetail().IsSome() && self.pane.RevealPanel())))
+        shell.EnableCommand("view-today", main)
+        shell.EnableCommand("view-upcoming", main)
+        shell.EnableCommand("view-trash", main)
+        shell.EnableCommand("empty-trash", main && trashed > 0)
+    }
+
+    /// Starts typing a new task, or a new list when there is none.
+    fn FocusAdd(self) void {
+        if listCount() == 0 {
+            self.NewList()
+            return
+        }
+        if currentQuery() != "" { self.search.Clear() }
+        if currentView() == trashView() { self.SelectView("list:" + targetList().Id) }
+        discard self.entry.GrabFocus()
+    }
+
+    /// Starts typing in the search field.
+    fn FocusSearch(self) void {
+        if self.onMain() { self.search.GrabFocusEntry() }
+    }
+
+    fn parseEntry(self) tasks.QuickEntry {
+        const typed = self.entry.GetText()
+        shown.With(fn(state windowState) tasks.QuickEntry capture(typed) {
+            tasks.ParseQuickEntryWith(typed, tasks.NowLocal(), state.skip)
+        })
+    }
+
+    fn updatePreview(self) void {
+        const typed = texts.Trim(self.entry.GetText())
+        if typed == "" { shown.Edit(fn(&state windowState) void { state.skip = everything() }) }
+        const stale = self.preview.Ids()
+        var index = 0
+        while index < stale.Len() {
+            self.preview.Remove(stale.At(index))
+            index += 1
+        }
+        if typed == "" {
+            self.previewRevealer.SetRevealChild(false)
+            return
+        }
+        const parsed = self.parseEntry()
+        if !parsed.Understood() {
+            self.previewRevealer.SetRevealChild(false)
+            return
+        }
+        match parsed.Due {
+            Some(due): {
+                self.addChip("due", i18n.Fill1(tasks.Tr("Due %s"), dueText(due, parsed.DueHasTime)), "x-office-calendar-symbolic")
+            }
+            None: {}
+        }
+        if parsed.Rrule != "" { self.addChip("repeat", tasks.DescribeRepeat(parsed.Rrule), "media-playlist-repeat-symbolic") }
+        if tasks.PriorityValue(parsed.Priority) > 0 {
+            const label = i18n.Fill1(tasks.Tr("%s Priority"), tasks.PriorityLabel(parsed.Priority))
+            self.addChip("priority", label, "tasks-priority-symbolic")
+        }
+        const window = self.handle()
+        parsed.Tags.Each(fn(at i32, tag String) void capture(window) {
+            discard at
+            window.addChip("tag:" + tag, "#" + tag, "tasks-tag-symbolic")
+        })
+        self.addChip("title", parsed.Title, "document-edit-symbolic")
+        self.preview.SetChipClosable("title", false)
+        self.previewRevealer.SetRevealChild(true)
+    }
+
+    fn addChip(self, id String, label String, icon String) void {
+        self.preview.Add(id, label)
+        self.preview.SetChipClosable(id, true)
+        const image = sit.NewImageFromIconName(icon)
+        image.SetPixelSize(14)
+        self.preview.SetChipPrefix(id, .Some(image.AsWidget()))
+        const chip = self.preview.Chip(id) else { return }
+        const rejected = text.Copy(id)
+        chip.OnCloseRequested(fn() void capture($rejected) {
+            const window = openTasksWindow() else { return }
+            window.rejectPart(rejected)
+        })
+        chip.Root.SetTooltipText(
+            if id == "title" { tasks.Tr("Title of the new task") } else { tasks.Tr("Understood from what you typed") }
+        )
+    }
+
+    fn rejectPart(self, id String) void {
+        shown.Edit(fn(&state windowState) void capture(id) {
+            if text.Equal(id, "due") { state.skip.Dates = false }
+            if text.Equal(id, "repeat") { state.skip.Repeats = false }
+            if text.Equal(id, "priority") { state.skip.Priorities = false }
+            if text.StartsWith(id, "tag:") { state.skip.IgnoredTags.Push(texts.Slice(id, 4, text.ByteLen(id))) }
+        })
+        self.updatePreview()
+        discard self.entry.GrabFocusWithoutSelecting()
+    }
+
+    fn quickAdd(self) void {
+        if texts.Trim(self.entry.GetText()) == "" return
+        const parsed = self.parseEntry()
+        const list = targetList()
+        const section = currentView()
+        editStore<void>(fn(&store tasks.TaskStore) void capture(parsed, list, section) {
+            const added = store.AddTask(list.Id, parsed.Title, "")
+            discard store.Edit(added.Key, fn(&item tasks.Todo) void capture(parsed, section) {
+                fillFromQuickEntry(&item, parsed)
+                if parsed.Due.IsSome() return
+                if section == todayView() { item.Due = .Some(tasks.NowLocal().DayStart()) }
+                if section == upcomingView() { item.Due = .Some(tasks.NowLocal().DayStart().AddDays(1)) }
+            })
+        })
+        self.entry.SetText("")
+        changedNow()
+        rescheduleReminders()
+    }
+
+    /// Stops the focus timer and shows it in the panel.
+    fn StopFocus(self) void {
+        stopFocus()
+        self.ReloadDetail()
+    }
+
+    /// Starts the focus timer on a task.
+    fn FocusOn(self, key u64) void {
+        const item = taskAt(key) else { return }
+        if item.Trashed() return
+        startFocus(item)
+        if isDetail(key) { self.ReloadDetail() }
+    }
+
+    /// Saves an edited task; a structural edit rebuilds the list at once.
+    fn TaskEdited(self, key u64, structural bool) void {
+        editTask(key, fn(&item tasks.Todo) void { item.Modified = tasks.NowUtc() })
+        scheduleSave()
+        rescheduleReminders()
+        if structural {
+            NotifyStore()
+            return
+        }
+        laterRefresh()
+    }
+
+    /// Marks a task as done or not done.
+    fn SetDone(self, key u64, done bool) void {
+        discard editStore<Option<tasks.Todo>>(fn(&store tasks.TaskStore) Option<tasks.Todo> capture(key, done) {
+            store.SetCompleted(key, done, tasks.NowUtc())
+        })
+        changedNow()
+        const detail = openDetail() else { return }
+        if detail.Key == key || isAbove(key, detail.Key) || isAbove(detail.Key, key) { self.ReloadDetail() }
+    }
+
+    /// Shows or hides the subtasks of a task.
+    fn ToggleExpanded(self, key u64) void {
+        editTask(key, fn(&item tasks.Todo) void { item.Expanded = !item.Expanded })
+        changedNow()
+    }
+
+    /// Opens the panel of a task.
+    fn ShowTask(self, key u64) void {
+        const item = taskAt(key) else { return }
+        const detail = NewTaskDetail(self.handle(), item)
+        setDetail(.Some(detail))
+        self.panel.SetChild(detail.Root)
+        self.pane.SetRevealPanel(true)
+    }
+
+    /// Shows the state of the focus timer and tells whether its bar came or went.
+    fn SyncFocus(self) bool { self.focusBar.Sync() }
+
+    /// Builds the panel again.
+    fn ReloadDetail(self) void {
+        const detail = openDetail() else { return }
+        const key = detail.Key
+        const window = self.handle()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(window, key) {
+            if isDetail(key) && taskAt(key).IsSome() { window.ShowTask(key) }
+            false
+        })
+    }
+
+    /// Closes the panel.
+    fn CloseDetail(self) void { self.pane.SetRevealPanel(false) }
+
+    /// Adds a step to a task.
+    fn AddSubtask(self, parent u64, title String) void {
+        const above = taskAt(parent) else { return }
+        if isReadOnly(above) return
+        editStore<void>(fn(&store tasks.TaskStore) void capture(above, title) {
+            const added = store.AddTask(above.ListId, title, above.Uid)
+            if above.Completed { discard store.SetCompleted(above.Key, false, tasks.NowUtc()) }
+            discard store.Edit(above.Key, fn(&item tasks.Todo) void { item.Expanded = true })
+            discard store.Edit(added.Key, fn(&item tasks.Todo) void { item.Modified = tasks.NowUtc() })
+        })
+        changedNow()
+        self.ReloadDetail()
+    }
+
+    /// Moves a task and its steps to another list.
+    fn MoveToList(self, key u64, id String) void {
+        const moved = editStore<bool>(fn(&store tasks.TaskStore) bool capture(key, id) { store.MoveToList(key, id) })
+        if !moved return
+        changedNow()
+        self.ReloadDetail()
+    }
+
+    /// Puts a dragged task before, after or inside another one.
+    fn DropTask(self, uid String, target u64, place DropPlace) bool {
+        const item = taskByUid(uid) else { return false }
+        const other = taskAt(target) else { return false }
+        if item.Key == target || item.Trashed() || isReadOnly(item) || isReadOnly(other) return false
+        const moved = editStore<bool>(fn(&store tasks.TaskStore) bool capture(item, other, place) {
+            match place {
+                Into: {
+                    if !store.Move(item.Key, other.ListId, other.Uid, 2147483647) return false
+                    discard store.Edit(other.Key, fn(&above tasks.Todo) void { above.Expanded = true })
+                    true
+                }
+                Before: store.MoveNextTo(item.Key, other, false)
+                After: store.MoveNextTo(item.Key, other, true)
+            }
+        })
+        if moved {
+            changedNow()
+            self.ReloadDetail()
+        }
+        moved
+    }
+
+    /// Moves a task to the trash, or asks before deleting it from an account.
+    fn TrashTask(self, key u64) void {
+        const item = taskAt(key) else { return }
+        if isReadOnly(item) return
+        const window = self.handle()
+        match listAt(item.ListId) {
+            Some(list): {
+                if list.Online() {
+                    self.confirm(
+                        i18n.Fill1(tasks.Tr("Delete %s?"), shownTitle(item, tasks.Tr("This Task"))),
+                        i18n.Fill1(tasks.Tr("Permanently deletes the task and its subtasks from %s."), list.AccountName),
+                        tasks.Tr("Delete"),
+                        fn() void capture(window, key) { window.discardTask(key) }
+                    )
+                    return
+                }
+            }
+            None: {}
+        }
+        self.discardTask(key)
+    }
+
+    fn discardTask(self, key u64) void {
+        const window = self.handle()
+        const row = shown.With(fn(state windowState) Option<TaskRow> capture(key) {
+            var found Option<TaskRow> = .None
+            state.rows.Each(fn(index i32, each TaskRow) void capture(key, &found) {
+                discard index
+                if each.Key == key { found = .Some(each) }
+            })
+            found
+        }) else {
+            self.discardNow(key)
+            return
+        }
+        self.animator.Remove(row.Row, fn() void capture(window, key) { window.discardNow(key) })
+    }
+
+    fn discardNow(self, key u64) void {
+        editStore<void>(fn(&store tasks.TaskStore) void capture(key) { store.Trash(key, tasks.NowUtc()) })
+        changedNow()
+        const detail = openDetail() else { return }
+        if detail.Key == key || isAbove(key, detail.Key) { self.CloseDetail() }
+    }
+
+    /// Takes a task out of the trash.
+    fn RestoreTask(self, key u64) void {
+        editStore<void>(fn(&store tasks.TaskStore) void capture(key) { store.Restore(key) })
+        changedNow()
+        if isDetail(key) { self.ReloadDetail() }
+    }
+
+    fn confirm(self, title String, description String, label String, $accepted fn() void) void {
+        const dialog = sinty.NewConfirmDialog(self.Shell.Window, title, "user-trash-symbolic", description, label, .Destructive)
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture($accepted) {
+            match response {
+                Primary: accepted()
+                _: {}
+            }
+        })
+        dialog.Present()
+    }
+
+    fn confirmPurge(self, key u64) void {
+        const item = taskAt(key) else { return }
+        self.confirm(
+            i18n.Fill1(tasks.Tr("Delete %s Forever?"), shownTitle(item, tasks.Tr("This Task"))),
+            tasks.Tr("Permanently deletes the task and its subtasks."),
+            tasks.Tr("Delete"),
+            fn() void capture(key) {
+                editStore<void>(fn(&store tasks.TaskStore) void capture(key) { store.Purge(key) })
+                changedNow()
+            }
+        )
+    }
+
+    fn confirmEmptyTrash(self) void {
+        const count = readStore<i32>(fn(store tasks.TaskStore) i32 { store.CountTrashed() })
+        if count == 0 return
+        self.confirm(
+            tasks.Tr("Empty the Trash?"),
+            i18n.Fill1(tasks.TrN("%d task will be deleted forever.", "Permanently deletes %d tasks.", count), format.I32(count)),
+            tasks.Tr("Empty Trash"),
+            fn() void {
+                editStore<void>(fn(&store tasks.TaskStore) void { store.EmptyTrash() })
+                changedNow()
+            }
+        )
+    }
+
+    fn setDueIn(self, key u64, days i32) void {
+        editTask(key, fn(&item tasks.Todo) void capture(days) {
+            item.Due = if days < 0 { Option<tasks.Moment>.None } else { Option<tasks.Moment>.Some(tasks.NowLocal().DayStart().AddDays(days)) }
+            item.DueHasTime = false
+            item.Reminded = 0
+        })
+        self.TaskEdited(key, true)
+        self.ReloadDetail()
+    }
+
+    /// Opens the menu of a task at a spot of its row.
+    fn TaskMenu(self, row TaskRow, x f64, y f64) void {
+        const item = taskAt(row.Key) else { return }
+        const key = row.Key
+        const window = self.handle()
+        self.list.SelectRow(row.Row)
+        const menu = sinty.NewContextMenu(row.Row)
+        menu.PointAt(num.Int(x), num.Int(y))
+        if item.Trashed() {
+            menu.AddItem(tasks.Tr("Restore"), "edit-undo-symbolic", fn() void capture(window, key) { window.RestoreTask(key) })
+            menu.AddSeparator()
+            menu.AddStyledItem(tasks.Tr("Delete Forever"), "user-trash-symbolic", "destructive-action", fn() void capture(window, key) {
+                window.confirmPurge(key)
+            })
+            menu.Popup()
+            return
+        }
+        menu.AddItem(tasks.Tr("Open"), "document-edit-symbolic", fn() void capture(window, key) { window.ShowTask(key) })
+        if isReadOnly(item) {
+            menu.Popup()
+            return
+        }
+        const done = item.Completed
+        menu.AddItem(
+            if done { tasks.Tr("Mark as Not Done") } else { tasks.Tr("Mark as Done") },
+            "object-select-symbolic",
+            fn() void capture(window, key, done) { window.SetDone(key, !done) }
+        )
+        menu.AddItem(tasks.Tr("Start Focus Timer"), "media-playback-start-symbolic", fn() void capture(window, key) { window.FocusOn(key) })
+        if services.CollabInstalled() {
+            const anchor = row.Row
+            menu.AddItem(tasks.Tr("Send to…"), "document-send-symbolic", fn() void capture(key, anchor) {
+                const sent = taskAt(key) else { return }
+                sendSharedTask(sent, anchor)
+            })
+        }
+        menu.AddItem(tasks.Tr("Add Subtask"), "list-add-symbolic", fn() void capture(window, key) { window.startSubtask(key) })
+        self.fillDueMenu(menu.AddSubmenu(tasks.Tr("Due"), "x-office-calendar-symbolic"), item)
+        self.fillPriorityMenu(menu.AddSubmenu(tasks.Tr("Priority"), "tasks-priority-symbolic"), item)
+        if listCount() > 1 { self.fillMoveMenu(menu.AddSubmenu(tasks.Tr("Move To"), "view-list-symbolic"), item) }
+        if item.ParentUid != "" {
+            menu.AddItem(tasks.Tr("Make Top-Level Task"), "go-up-symbolic", fn() void capture(key) {
+                const moved = editStore<bool>(fn(&store tasks.TaskStore) bool capture(key) {
+                    const found = store.Task(key) else { return false }
+                    store.Move(key, found.ListId, "", 2147483647)
+                })
+                if moved { changedNow() }
+            })
+        }
+        menu.AddSeparator()
+        menu.AddStyledItem(
+            if isOnline(item) { tasks.Tr("Delete…") } else { tasks.Tr("Move to Trash") },
+            "user-trash-symbolic",
+            "destructive-action",
+            fn() void capture(window, key) { window.TrashTask(key) }
+        )
+        menu.Popup()
+    }
+
+    fn startSubtask(self, key u64) void {
+        self.ShowTask(key)
+        const window = self.handle()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(window, key) {
+            const above = taskAt(key) else { return false }
+            const added = editStore<tasks.Todo>(fn(&store tasks.TaskStore) tasks.Todo capture(above) {
+                store.AddTask(above.ListId, "", above.Uid)
+            })
+            editTask(key, fn(&item tasks.Todo) void { item.Expanded = true })
+            changedNow()
+            window.ShowTask(added.Key)
+            const detail = openDetail() else { return false }
+            detail.FocusTitle()
+            false
+        })
+    }
+
+    fn fillDueMenu(self, menu sinty.ContextMenu, item tasks.Todo) void {
+        const window = self.handle()
+        const key = item.Key
+        menu.AddItem(tasks.Tr("Today"), "", fn() void capture(window, key) { window.setDueIn(key, 0) })
+        menu.AddItem(tasks.Tr("Tomorrow"), "", fn() void capture(window, key) { window.setDueIn(key, 1) })
+        menu.AddItem(tasks.Tr("Next Week"), "", fn() void capture(window, key) { window.setDueIn(key, 7) })
+        if item.Due.IsSome() {
+            menu.AddItem(tasks.Tr("No Date"), "", fn() void capture(window, key) { window.setDueIn(key, -1) })
+        }
+    }
+
+    fn fillPriorityMenu(self, menu sinty.ContextMenu, item tasks.Todo) void {
+        const window = self.handle()
+        const key = item.Key
+        var level = 3
+        while level >= 0 {
+            const chosen = tasks.PriorityOf(i64.From(level))
+            const icon = if tasks.PriorityValue(item.Priority) == level { "object-select-symbolic" } else { "" }
+            level -= 1
+            menu.AddItem(tasks.PriorityLabel(chosen), icon, fn() void capture(window, key, chosen) {
+                editTask(key, fn(&changed tasks.Todo) void capture(chosen) { changed.Priority = chosen })
+                window.TaskEdited(key, true)
+                window.ReloadDetail()
+            })
+        }
+    }
+
+    fn fillMoveMenu(self, menu sinty.ContextMenu, item tasks.Todo) void {
+        const window = self.handle()
+        const key = item.Key
+        const lists = everyList()
+        var index = 0
+        while index < lists.Len() {
+            const list = col.At(lists, index)
+            index += 1
+            if list.ReadOnly || (text.Equal(list.Id, item.ListId) && item.ParentUid == "") { continue }
+            const target = text.Copy(list.Id)
+            menu.AddItem(list.Label(), "", fn() void capture(window, key, $target) { window.MoveToList(key, target) })
+        }
+    }
+
+    fn listMenu(self, anchor sit.WidgetRef, list tasks.TaskList, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(anchor)
+        menu.PointAt(num.Int(x), num.Int(y))
+        self.fillListMenu(menu, list, anchor)
+        menu.Popup()
+    }
+
+    fn addListItem(self, menu sinty.ContextMenu, label String, icon String, list tasks.TaskList, $chosen fn(TasksWindow, tasks.TaskList) void) void {
+        const window = self.handle()
+        const id = text.Copy(list.Id)
+        menu.AddItem(label, icon, fn() void capture(window, $id, $chosen) {
+            const target = listAt(id) else { return }
+            chosen(window, target)
+        })
+    }
+
+    fn addDoneItem(self, menu sinty.ContextMenu) void {
+        const label = if showsCompleted() { tasks.Tr("Hide Done Tasks") } else { tasks.Tr("Show Done Tasks") }
+        menu.AddItem(label, "object-select-symbolic", fn() void { toggleShowCompleted() })
+    }
+
+    fn fillListMenu(self, menu sinty.ContextMenu, list tasks.TaskList, anchor sit.WidgetRef) void {
+        const window = self.handle()
+        const done = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { store.CompletedIn(list.Id).Len() })
+        if list.Online() {
+            self.addListItem(menu, tasks.Tr("Sync Now"), "view-refresh-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+                discard owner
+                syncOnline(target.Id)
+            })
+            self.addListItem(menu, tasks.Tr("Export…"), "document-save-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+                owner.ExportTasks(.Some(target.Clone()))
+            })
+            self.addDoneItem(menu)
+            if !list.ReadOnly && done > 0 {
+                self.addListItem(menu, tasks.Tr("Clear Done Tasks…"), "edit-clear-all-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+                    owner.clearCompleted(target)
+                })
+            }
+            menu.AddSeparator()
+            menu.AddItem(tasks.Tr("Online Accounts"), "emblem-system-symbolic", fn() void capture(window) { window.openAccounts() })
+            return
+        }
+        self.addListItem(menu, tasks.Tr("Rename…"), "document-edit-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+            owner.RenameList(.Some(target.Clone()))
+        })
+        self.addListItem(menu, tasks.Tr("Export…"), "document-save-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+            owner.ExportTasks(.Some(target.Clone()))
+        })
+        if writableAccounts(true).Len() > 0 {
+            self.addListItem(menu, tasks.Tr("Move to Account..."), "folder-remote-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+                owner.chooseDestination(.Some(target.Clone()))
+            })
+        }
+        self.addDoneItem(menu)
+        if done > 0 {
+            self.addListItem(menu, tasks.Tr("Clear Done Tasks"), "edit-clear-all-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+                owner.clearCompleted(target)
+            })
+        }
+        if services.CollabInstalled() { self.fillShareItems(menu, list, anchor) }
+        menu.AddSeparator()
+        const id = text.Copy(list.Id)
+        menu.AddStyledItem(tasks.Tr("Delete List…"), "user-trash-symbolic", "destructive-action", fn() void capture(window, $id) {
+            window.confirmDeleteList(listAt(id))
+        })
+    }
+
+    fn fillShareItems(self, menu sinty.ContextMenu, list tasks.TaskList, anchor sit.WidgetRef) void {
+        menu.AddSeparator()
+        const shared = isSharedList(list.Id)
+        const hosting = hostsSharedList(list.Id)
+        const share = if shared { tasks.Tr("Invite More People…") } else { tasks.Tr("Share List…") }
+        if !shared || hosting {
+            self.addListItem(menu, share, "system-users-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void capture(anchor) {
+                discard owner
+                shareList(target, anchor)
+            })
+        }
+        if !shared return
+        const stop = if hosting { tasks.Tr("Stop Sharing") } else { tasks.Tr("Leave Shared List") }
+        self.addListItem(menu, stop, "process-stop-symbolic", list, fn(owner TasksWindow, target tasks.TaskList) void {
+            discard owner
+            stopSharedList(target.Id)
+        })
+    }
+
+    fn showMore(self) void {
+        const list = currentList() else { return }
+        const menu = sinty.NewContextMenu(self.stack)
+        match self.moreBubble.ComputeBounds(self.stack) {
+            Some(bounds): {
+                menu.Popover.SetPointingTo(.Some(sit.Rectangle {
+                    X = num.Int(bounds.X)
+                    Y = num.Int(bounds.Y)
+                    Width = num.Int(bounds.Width)
+                    Height = num.Int(bounds.Height)
+                }))
+            }
+            None: {}
+        }
+        menu.Popover.SetPosition(.Bottom)
+        self.fillListMenu(menu, list, self.stack.AsWidget())
+        menu.Popup()
+    }
+
+    fn clearCompleted(self, list tasks.TaskList) void {
+        if list.ReadOnly return
+        const count = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { store.CompletedIn(list.Id).Len() })
+        const id = text.Copy(list.Id)
+        if !list.Online() || count == 0 {
+            discardCompleted(id)
+            return
+        }
+        self.confirm(
+            tasks.Tr("Delete the Done Tasks?"),
+            i18n.Fill2(tasks.TrN("%d task is deleted from %s.", "%d tasks are deleted from %s.", count), format.I32(count), list.AccountName),
+            tasks.Tr("Delete"),
+            fn() void capture($id) { discardCompleted(id) }
+        )
+    }
+
+    fn askName(self, title String, label String, initial String, $done fn(String) void) void {
+        const dialog = sinty.NewConfirmDialog(self.Shell.Window, title, "", "", label, .Suggested)
+        dialog.Dialog.Window.SetDefaultSize(400, 0)
+        const group = sinty.NewPreferencesGroup("")
+        const entry = sinty.NewEntryRow(tasks.Tr("List Name"), initial)
+        group.AddRow(entry.Row)
+        dialog.CustomArea().Append(group.Root)
+        dialog.SetPrimarySensitive(texts.Trim(initial) != "")
+        entry.OnChanged(fn() void capture(dialog, entry) { dialog.SetPrimarySensitive(texts.Trim(entry.Text()) != "") })
+        const answer = sinty.NewCallback<String>($done)
+        const typed = answer.Clone()
+        entry.OnEntryActivated(fn() void capture(dialog, entry, $typed) {
+            const name = texts.Trim(entry.Text())
+            if name == "" return
+            typed.Call(name)
+            dialog.CloseDialog()
+        })
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(entry, $answer) {
+            const name = texts.Trim(entry.Text())
+            match response {
+                Primary: { if name != "" { answer.Call(name) } }
+                _: {}
+            }
+        })
+        dialog.Present()
+        discard entry.GrabFocus()
+    }
+
+    /// Asks the name and the place of a new list.
+    fn NewList(self) void { self.chooseDestination(.None) }
+
+    fn chooseDestination(self, source Option<tasks.TaskList>) void {
+        const moving = source.IsSome()
+        const owners = writableAccounts(moving)
+        var options = col.NewVec<sinty.AppSettingOption>()
+        if !moving { options.Push(sinty.AppSettingOption { Id = "" Label = tasks.Tr("On This Device") Subtitle = "" }) }
+        owners.Each(fn(index i32, owner OnlineAccount) void capture(&options) {
+            discard index
+            options.Push(sinty.AppSettingOption { Id = text.Copy(owner.Id) Label = text.Copy(owner.Name) Subtitle = "" })
+        })
+        if options.Len() == 0 return
+        const title = match source {
+            Some(list): i18n.Fill1(tasks.Tr("Move %s to an Account?"), list.Name)
+            None: tasks.Tr("New List")
+        }
+        const about = if moving {
+            tasks.Tr("Google keeps due dates without times. Recurrence, reminders, tags and priorities stay on this device. The local list stays until every task is accepted.")
+        } else { "" }
+        const label = if moving { tasks.Tr("Move List") } else { tasks.Tr("Create") }
+        const dialog = sinty.NewConfirmDialog(self.Shell.Window, title, "", about, label, .Suggested)
+        dialog.Dialog.Window.SetDefaultSize(440, 0)
+        const group = sinty.NewPreferencesGroup("")
+        const entry = sinty.NewEntryRow(tasks.Tr("List Name"), "")
+        if !moving { group.AddRow(entry.Row) }
+        const account = sinty.NewOptionsSelectionRow(tasks.Tr("Account"), options, col.At(options, 0).Id)
+        group.AddRow(account.AsWidget())
+        dialog.CustomArea().Append(group.Root)
+        dialog.SetPrimarySensitive(moving)
+        entry.OnChanged(fn() void capture(dialog, entry) { dialog.SetPrimarySensitive(texts.Trim(entry.Text()) != "") })
+        const window = self.handle()
+        const sourceId = match source {
+            Some(list): text.Copy(list.Id)
+            None: ""
+        }
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(window, entry, account, $sourceId) {
+            match response {
+                Primary: window.takeDestination(sourceId, account.CurrentValue(), texts.Trim(entry.Text()))
+                _: {}
+            }
+        })
+        dialog.Present()
+        if !moving { discard entry.GrabFocus() }
+    }
+
+    fn takeDestination(self, source String, account String, name String) void {
+        if source == "" && name == "" return
+        if account != "" {
+            self.runDestination(source, account, name)
+            return
+        }
+        const created = editStore<tasks.TaskList>(fn(&store tasks.TaskStore) tasks.TaskList capture(name) { store.AddList(name) })
+        changedNow()
+        self.SelectView("list:" + created.Id)
+    }
+
+    fn runDestination(self, source String, account String, name String) void {
+        const moving = source != ""
+        const progress = sinty.NewConfirmDialog(
+            self.Shell.Window,
+            if moving { tasks.Tr("Moving List") } else { tasks.Tr("Creating List") },
+            "folder-remote-symbolic",
+            tasks.Tr("Waiting for the account to confirm the destination."),
+            tasks.Tr("Stop"),
+            .Default
+        )
+        const window = self.handle()
+        const finished = fn(id String, problem String) void capture(window, progress, moving) {
+            progress.CloseDialog()
+            if problem != "" {
+                window.ShowError(if moving { tasks.Tr("Local List Kept") } else { tasks.Tr("Can't Create the List") }, problem)
+                return
+            }
+            changedNow()
+            window.SelectView("list:" + id)
+        }
+        const run = if moving { transferOnlineList(source, account, $finished) } else { createOnlineList(account, name, $finished) }
+        progress.OnResponse(fn(response sinty.ConfirmResponse) void capture($run) {
+            discard response
+            stopOnlineRun(run)
+        })
+        progress.Present()
+    }
+
+    /// Asks a new name for a list kept here.
+    fn RenameList(self, $found Option<tasks.TaskList>) void {
+        const list = found else { return }
+        if list.Online() return
+        const id = text.Copy(list.Id)
+        self.askName(tasks.Tr("Rename List"), tasks.Tr("Rename"), list.Name, fn(name String) void capture($id) {
+            editStore<void>(fn(&store tasks.TaskStore) void capture(id, name) { store.RenameList(id, name) })
+            changedNow()
+        })
+    }
+
+    fn confirmDeleteList(self, $found Option<tasks.TaskList>) void {
+        const list = found else { return }
+        if list.Online() return
+        const count = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { store.CountOpen(list.Id) })
+        const about = if count > 0 {
+            i18n.Fill1(tasks.TrN("Its %d open task moves to the trash.", "Its %d open tasks move to the trash.", count), format.I32(count))
+        } else { tasks.Tr("Its tasks move to the trash.") }
+        const id = text.Copy(list.Id)
+        self.confirm(i18n.Fill1(tasks.Tr("Delete %s?"), list.Name), about, tasks.Tr("Delete"), fn() void capture($id) {
+            editStore<void>(fn(&store tasks.TaskStore) void capture(id) { store.RemoveList(id, tasks.NowUtc()) })
+            changedNow()
+        })
+    }
+
+    /// Asks for calendar files and imports their tasks.
+    fn ImportFile(self) void {
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tasks.Tr("Import Tasks"))
+        const filter = sit.NewFileFilter()
+        filter.SetName(tasks.Tr("iCalendar Files"))
+        filter.AddSuffix("ics")
+        filter.AddSuffix("ical")
+        filter.AddSuffix("ifb")
+        filter.AddMimeType("text/calendar")
+        dialog.SetFilters([filter])
+        const window = self.handle()
+        dialog.OpenMultipleAsync(.Some(self.Shell.Window), .None, fn(chooser sit.FileDialog, $answer sit.FileDialogResult) void capture(window) {
+            var files = match chooser.OpenMultipleFinish($answer) {
+                Ok(found): found
+                Err(problem): {
+                    discard problem
+                    return
+                }
+            }
+            while true {
+                const file = files.PopFront() else { break }
+                window.ImportCalendar(file)
+            }
+        })
+    }
+
+    /// Imports the tasks of a calendar file.
+    fn ImportCalendar(self, uri String) void {
+        const path = filePath(uri)
+        const base = baseName(path)
+        const content = match readCalendar(path) {
+            Ok(found): found
+            Err(problem): {
+                self.ShowError(tasks.Tr("Could Not Import"), problem)
+                return
+            }
+        }
+        const calendar = tasks.ParseICal(content)
+        if calendar.Items.Len() == 0 {
+            self.ShowError(
+                tasks.Tr("No Tasks Found"),
+                i18n.Fill1(tasks.Tr("%s has no to-do items (VTODO). Events are not imported."), base)
+            )
+            return
+        }
+        const fallback = withoutExtension(base)
+        const count = editStore<i32>(fn(&store tasks.TaskStore) i32 capture(calendar, fallback) {
+            tasks.ImportICal(&store, calendar, fallback)
+        })
+        changedNow()
+        match taskByUid(col.At(calendar.Items, 0).Task.Uid) {
+            Some(first): self.SelectView("list:" + first.ListId)
+            None: {}
+        }
+        self.subtitle.SetLabel(i18n.Fill1(tasks.TrN("%d task imported", "%d tasks imported", count), format.I32(count)))
+        self.subtitle.SetVisible(true)
+    }
+
+    /// Writes a list, or every list, to a calendar file.
+    fn ExportTasks(self, list Option<tasks.TaskList>) void {
+        const id = match list {
+            Some(found): text.Copy(found.Id)
+            None: ""
+        }
+        const name = match list {
+            Some(found): text.Copy(found.Name)
+            None: tasks.Tr("Tasks")
+        }
+        const calendar = match list {
+            Some(found): text.Copy(found.Name)
+            None: ""
+        }
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tasks.Tr("Export Tasks"))
+        dialog.SetInitialName(texts.Replace(name, "/", "-") + ".ics")
+        const window = self.handle()
+        dialog.SaveAsync(.Some(self.Shell.Window), .None, fn(chooser sit.FileDialog, $answer sit.FileDialogResult) void capture(window, $id, $calendar) {
+            const file = match chooser.SaveFinish($answer) {
+                Ok(found): found
+                Err(problem): {
+                    discard problem
+                    return
+                }
+            }
+            const content = readStore<String>(fn(store tasks.TaskStore) String capture(id, calendar) {
+                tasks.ExportICal(exportedTasks(store, id), store, calendar, tasks.NowUtc())
+            })
+            const problem = writeCalendar(filePath(file), content)
+            if problem != "" { window.ShowError(tasks.Tr("Could Not Export"), problem) }
+        })
+    }
+
+    /// Shows a problem.
+    fn ShowError(self, title String, message String) void {
+        sinty.NewMessageDialog(self.Shell.Window, title, "dialog-error-symbolic", message, "").Present()
+    }
+
+    /// Opens the list of a task, unfolds what hides it and shows its panel.
+    fn RevealTask(self, uid String) void {
+        const item = taskByUid(uid) else { return }
+        if item.Trashed() {
+            self.SelectView(trashView())
+            self.ShowTask(item.Key)
+            return
+        }
+        self.SelectView("list:" + item.ListId)
+        const changed = editStore<bool>(fn(&store tasks.TaskStore) bool capture(item) {
+            var unfolded = false
+            var above = store.ParentOf(item)
+            while true {
+                const parent = above else { break }
+                if !parent.Expanded {
+                    discard store.Edit(parent.Key, fn(&hidden tasks.Todo) void { hidden.Expanded = true })
+                    unfolded = true
+                }
+                above = store.ParentOf(parent)
+            }
+            unfolded
+        })
+        if changed { self.Refresh() }
+        self.ShowTask(item.Key)
+    }
+
+    fn activeTask(self) Option<u64> {
+        match openDetail() {
+            Some(detail): { if self.pane.RevealPanel() return .Some(detail.Key) }
+            None: {}
+        }
+        const row = self.selected() else { return .None }
+        .Some(row.Key)
+    }
+
+    fn runCommand(self, name String) void {
+        if name == "new-task" { self.FocusAdd() }
+        if name == "new-list" { self.NewList() }
+        if name == "import" { self.ImportFile() }
+        if name == "export-list" && currentList().IsSome() { self.ExportTasks(currentList()) }
+        if name == "export-all" && listCount() > 0 { self.ExportTasks(.None) }
+        if name == "find" { self.FocusSearch() }
+        if name == "rename-list" { self.RenameList(currentList()) }
+        if name == "delete-list" { self.confirmDeleteList(currentList()) }
+        if name == "clear-completed" { self.clearCurrent() }
+        if name == "delete-task" { self.deleteSelected() }
+        if name == "view-today" && self.onMain() { self.SelectView(todayView()) }
+        if name == "view-upcoming" && self.onMain() { self.SelectView(upcomingView()) }
+        if name == "view-trash" && self.onMain() { self.SelectView(trashView()) }
+        if name == "focus-task" { self.focusActive() }
+        if name == "empty-trash" { self.confirmEmptyTrash() }
+        if name == "close" { self.Shell.Window.Close() }
+        if name == "sync-now" { syncOnline("") }
+    }
+
+    fn clearCurrent(self) void {
+        const list = currentList() else { return }
+        self.clearCompleted(list)
+    }
+
+    fn focusActive(self) void {
+        const key = self.activeTask() else { return }
+        self.FocusOn(key)
+    }
+
+    fn deleteSelected(self) void {
+        const row = self.selected() else { return }
+        const item = taskAt(row.Key) else { return }
+        if !item.Trashed() { self.TrashTask(row.Key) }
+    }
+
+    fn installActions(self) void {
+        const window = self.handle()
+        const names = [
+            "new-task", "new-list", "import", "export-list", "export-all", "find", "rename-list", "delete-list",
+            "clear-completed", "delete-task", "view-today", "view-upcoming", "view-trash", "focus-task", "empty-trash",
+            "close", "sync-now"
+        ]
+        var index usize = 0
+        while index < len(names) {
+            const name = text.Copy(names[index])
+            self.Shell.AddCommand(names[index], fn() void capture(window, $name) { window.runCommand(name) })
+            index += 1
+        }
+        discard self.list.OnSelectedRowsChanged(fn() void capture(window) { window.syncActions() })
+        const keys = sit.NewEventControllerKey()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(window) {
+            discard code
+            discard state
+            if keyval != sit.KeyEscape() return false
+            if window.pane.RevealPanel() {
+                window.CloseDetail()
+                return true
+            }
+            if currentQuery() != "" {
+                window.search.Clear()
+                return true
+            }
+            false
+        })
+        self.Shell.Window.AddController(keys)
+    }
+
+    fn listKey(self, keyval u32, state u32) bool {
+        const row = self.selected() else { return false }
+        const item = taskAt(row.Key) else { return false }
+        if keyval == sit.KeyDelete() || keyval == sit.KeyKP_Delete() {
+            if item.Trashed() { self.confirmPurge(row.Key) } else { self.TrashTask(row.Key) }
+            return true
+        }
+        if keyval == sit.Keyspace() && !item.Trashed() {
+            self.SetDone(row.Key, !item.Completed)
+            return true
+        }
+        if keyval == sit.KeyMenu() || (keyval == sit.KeyF10() && (state & sit.ModifierTypeShiftMask()) != 0) {
+            self.TaskMenu(row, 24.0, f64.From(row.Row.GetHeight() / 2))
+            return true
+        }
+        false
+    }
+
+    fn connect(self) void {
+        const window = self.handle()
+        discard self.entry.OnActivate(fn() void capture(window) { window.quickAdd() })
+        discard self.entry.OnChanged(fn() void capture(window) { window.updatePreview() })
+        discard self.statusButton.OnClicked(fn() void capture(window) {
+            const list = currentList()
+            const attention = match list {
+                Some(found): found.Attention
+                None: false
+            }
+            if attention {
+                window.openAccounts()
+                return
+            }
+            syncOnline(viewListId())
+        })
+        discard self.list.OnRowActivated(fn(row sit.ListBoxRow) void capture(window) {
+            const chosen = window.rowOf(row) else { return }
+            window.ShowTask(chosen.Key)
+        })
+        const keys = sit.NewEventControllerKey()
+        discard keys.OnKeyPressed(fn(keyval u32, code u32, state u32) bool capture(window) {
+            discard code
+            window.listKey(keyval, state)
+        })
+        self.list.AddController(keys)
+        self.pane.OnPanelClosed(fn() void capture(window) {
+            window.panel.UnsetChild()
+            setDetail(.None)
+            window.syncActions()
+        })
+        self.focusBar.Connect(window)
+    }
+}
+
+struct listPageContent {
+    Heading String
+    Subtitle String
+    Items col.Vec<tasks.Todo>
+    Depths col.Vec<i32>
+    Tree bool
+}
+
+fn flatPage(heading String, subtitle String, $items col.Vec<tasks.Todo>) listPageContent {
+    listPageContent {
+        Heading = text.Copy(heading)
+        Subtitle = text.Copy(subtitle)
+        Items = items
+        Depths = col.NewVec<i32>()
+        Tree = false
+    }
+}
+
+fn listPage(now tasks.Moment) listPageContent {
+    const query = currentQuery()
+    const section = currentView()
+    if query != "" {
+        const items = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(query) { store.Search(query) })
+        const count = items.Len()
+        return flatPage(tasks.Tr("Search"), i18n.Fill1(tasks.TrN("%d task found", "%d tasks found", count), format.I32(count)), $items)
+    }
+    if section == todayView() {
+        const items = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(now) { store.Today(now) })
+        return flatPage(tasks.Tr("Today"), now.Format("%A %-d %B"), $items)
+    }
+    if section == upcomingView() {
+        const items = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(now) { store.Upcoming(now) })
+        const count = items.Len()
+        const about = i18n.Fill1(tasks.TrN("%d task coming up", "%d tasks coming up", count), format.I32(count))
+        return flatPage(tasks.Tr("Upcoming"), about, $items)
+    }
+    if section == trashView() {
+        const items = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> { store.TrashedRoots() })
+        const about = if items.Len() > 0 { tasks.Tr("Trash") } else { "" }
+        return flatPage(tasks.Tr("Trash"), about, $items)
+    }
+    treePage()
+}
+
+fn treePage() listPageContent {
+    var page = flatPage("", "", col.NewVec<tasks.Todo>())
+    page.Tree = true
+    const list = currentList() else { return page }
+    page.Heading = text.Copy(list.Name)
+    const showDone = showsCompleted()
+    readStore<void>(fn(store tasks.TaskStore) void capture(list, showDone, &page) {
+        collectTree(store, list.Id, "", 0, showDone, &page)
+    })
+    const open = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { store.CountOpen(list.Id) })
+    const done = readStore<i32>(fn(store tasks.TaskStore) i32 capture(list) { doneIn(store, list.Id) })
+    page.Subtitle = if done > 0 {
+        i18n.Fill2(tasks.Tr("%d to do, %d done"), format.I32(open), format.I32(done))
+    } else { i18n.Fill1(tasks.TrN("%d to do", "%d to do", open), format.I32(open)) }
+    if done > 0 && !showDone { page.Subtitle = page.Subtitle + ", " + tasks.Tr("done tasks hidden") }
+    page
+}
+
+fn collectTree(store tasks.TaskStore, listId String, parent String, depth i32, showDone bool, &page listPageContent) void {
+    const items = store.Children(listId, parent, false)
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        if item.Completed && !showDone { continue }
+        const uid = text.Copy(item.Uid)
+        const unfolded = item.Expanded
+        page.Items.Push($item)
+        page.Depths.Push(depth)
+        if unfolded { collectTree(store, listId, uid, depth + 1, showDone, &page) }
+    }
+}
+
+fn doneIn(store tasks.TaskStore, listId String) i32 {
+    var done = 0
+    store.Tasks.Each(fn(index i32, item tasks.Todo) void capture(listId, &done) {
+        discard index
+        if text.Equal(item.ListId, listId) && !item.Trashed() && item.Completed { done += 1 }
+    })
+    done
+}
+
+fn exportedTasks(store tasks.TaskStore, id String) col.Vec<tasks.Todo> {
+    if id != "" return store.InOrder(id)
+    var items = col.NewVec<tasks.Todo>()
+    store.Lists.Each(fn(index i32, list tasks.TaskList) void capture(store, &items) {
+        discard index
+        store.InOrder(list.Id).Each(fn(at i32, item tasks.Todo) void capture(&items) {
+            discard at
+            items.Push(item.Clone())
+        })
+    })
+    items
+}
+
+fn discardCompleted(id String) void {
+    editStore<void>(fn(&store tasks.TaskStore) void capture(id) {
+        const done = store.CompletedIn(id)
+        const now = tasks.NowUtc()
+        var index = 0
+        while index < done.Len() {
+            store.Trash(col.At(done, index).Key, now)
+            index += 1
+        }
+    })
+    changedNow()
+}
+
+fn detailUid() String {
+    const detail = openDetail() else { return "" }
+    const item = taskAt(detail.Key) else { return "" }
+    text.Copy(item.Uid)
+}
+
+fn knownView(section String) bool {
+    if section == todayView() || section == upcomingView() || section == trashView() return true
+    if !text.StartsWith(section, "list:") return false
+    listAt(texts.Slice(section, 5, text.ByteLen(section))).IsSome()
+}
+
+fn savedSkip() sinty.Variant {
+    shown.With(fn(state windowState) sinty.Variant {
+        var sorted = col.CloneTexts(state.skip.IgnoredTags)
+        sorted.Sort(fn(left String, right String) i32 { text.Compare(left, right) })
+        var tags = texts.NewList()
+        sorted.Each(fn(index i32, tag String) void capture(&tags) {
+            discard index
+            tags.Append(text.Copy(tag))
+        })
+        var skip = sinty.NewVariantBuilder("(bbbas)")
+        skip.Add(sinty.VariantBool(!state.skip.Dates))
+        skip.Add(sinty.VariantBool(!state.skip.Repeats))
+        skip.Add(sinty.VariantBool(!state.skip.Priorities))
+        skip.Add(sinty.VariantStrings(tags))
+        skip.End()
+    })
+}
+
+fn restoreSkip(skip sinty.Variant) void {
+    if !skip.Is("(bbbas)") return
+    const tags = skip.At(3).Strings()
+    shown.Edit(fn(&state windowState) void capture(skip, tags) {
+        var ignored = col.NewVec<String>()
+        var index = 0
+        while index < tags.Len() {
+            ignored.Push(text.Copy(tags.At(index)))
+            index += 1
+        }
+        state.skip = tasks.QuickOptions {
+            Dates = !skip.At(0).Bool()
+            Repeats = !skip.At(1).Bool()
+            Priorities = !skip.At(2).Bool()
+            IgnoredTags = $ignored
+        }
+    })
+}
+
+fn dueText(due tasks.Moment, timed bool) String {
+    var probe = tasks.NewTask()
+    probe.Due = .Some(due)
+    probe.DueHasTime = timed
+    tasks.FormatDue(probe, tasks.NowLocal())
+}
+
+fn fillFromQuickEntry(&item tasks.Todo, parsed tasks.QuickEntry) void {
+    parsed.Tags.Each(fn(index i32, tag String) void capture(&item) {
+        discard index
+        if !col.HasText(item.Tags, tag) { item.Tags.Push(text.Copy(tag)) }
+    })
+    item.Priority = parsed.Priority
+    item.Rrule = text.Copy(parsed.Rrule)
+    if parsed.Due.IsNone() return
+    item.Due = parsed.Due
+    item.DueHasTime = parsed.DueHasTime
+}
+
+fn welcomePage(shell sinty.AppWindow) sinty.WelcomePage {
+    const page = sinty.NewWelcomePage(
+        "dev.sinty.tasks",
+        tasks.Tr("Tasks"),
+        tasks.Tr("To-do lists with due dates, subtasks and reminders")
+    )
+    page.AddAction("text-x-generic", tasks.Tr("New List"), tasks.Tr("Start a list of things to do"), fn() void capture(shell) {
+        shell.RunCommand("new-list")
+    })
+    page.AddAction("text-calendar", tasks.Tr("Import"), tasks.Tr("Tasks from an iCalendar file of another app"), fn() void capture(shell) {
+        shell.RunCommand("import")
+    })
+    page
+}
+
+/// The message of the window parts that are answered in place.
+fn windowCode() u64 { 1 }
+
+fn buildPreview(host sinty.AppHost) sinty.ChipBar {
+    const preview = sinty.NewChipBar(host.Emitter(), windowCode(), windowCode(), windowCode())
+    preview.SetEllipsizeLabels(false)
+    preview.SetCloseTooltip(tasks.Tr("Keep These Words in the Title"))
+    preview.Root.SetMarginStart(16)
+    preview.Root.SetMarginEnd(16)
+    preview
+}
+
+fn slideRevealer(child sit.Widget) sit.Revealer {
+    const revealer = sit.NewRevealer()
+    revealer.SetTransitionType(.SlideDown)
+    revealer.SetChild(child)
+    revealer
+}
+
+fn buildEntry() sit.Entry {
+    const entry = sit.NewEntry()
+    entry.SetPlaceholderText(tasks.Tr("Add a task, like: Call Anna tomorrow at 5pm #work !high"))
+    entry.SetIconFromIconName(.Primary, "list-add-symbolic")
+    entry.SetMarginStart(24)
+    entry.SetMarginEnd(24)
+    entry.SetMarginBottom(8)
+    entry.AddCssClass("tasks-add")
+    entry
+}
+
+fn sideScroll() sit.ScrolledWindow {
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll
+}
+
+/// Builds the window of the app.
+fn NewTasksWindow(host sinty.AppHost) TasksWindow {
+    forgetTasksWindow()
+    const shell = host.NewWindow(tasks.Tr("Tasks"), 1100, 740)
+    const sidebar = sinty.NewAppSidebar(230)
+    shell.SetSidebar(sidebar.Root)
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    discard stack.AddNamed(welcomePage(shell).Root, "welcome")
+    const main = sit.NewBox(.Vertical, 0)
+    main.SetHexpand(true)
+    const header = sit.NewBox(.Vertical, 2)
+    header.SetMarginStart(28)
+    header.SetMarginEnd(28)
+    header.SetMarginTop(16)
+    header.SetMarginBottom(10)
+    sinty.ApplyViewEdge(header)
+    const heading = sit.NewLabel("")
+    heading.SetXalign(0.0)
+    heading.SetEllipsize(.End)
+    heading.AddCssClass("title-2")
+    header.Append(heading)
+    const subtitle = sit.NewLabel("")
+    subtitle.SetXalign(0.0)
+    subtitle.AddCssClass("dim-label")
+    header.Append(subtitle)
+    const statusBox = sit.NewBox(.Horizontal, 8)
+    statusBox.SetMarginTop(4)
+    const statusLabel = sit.NewLabel("")
+    statusLabel.SetXalign(0.0)
+    statusLabel.SetEllipsize(.End)
+    statusLabel.SetMaxWidthChars(90)
+    statusLabel.AddCssClass("caption")
+    statusLabel.AddCssClass("dim-label")
+    statusBox.Append(statusLabel)
+    const statusButton = sit.NewButton()
+    statusButton.SetValign(.Center)
+    statusBox.Append(statusButton)
+    statusBox.SetVisible(false)
+    header.Append(statusBox)
+    main.Append(header)
+    const entry = buildEntry()
+    main.Append(entry)
+    const preview = buildPreview(host)
+    const previewRevealer = slideRevealer(preview.Root)
+    main.Append(previewRevealer)
+    const focusBar = NewFocusBar()
+    main.Append(focusBar.Revealer)
+    const list = sit.NewListBox()
+    list.AddCssClass("tasks-list")
+    list.SetSelectionMode(.Single)
+    const scroll = sideScroll()
+    scroll.SetChild(list)
+    const empty = sinty.NewStatusPage("", "", "")
+    const body = sit.NewStack()
+    body.SetVexpand(true)
+    discard body.AddNamed(scroll, "list")
+    discard body.AddNamed(empty.Root, "empty")
+    main.Append(body)
+    const pane = sinty.NewDetailPane(main)
+    pane.Widget.SetHexpand(true)
+    pane.SetPanelWidth(416)
+    const content = sit.NewBox(.Horizontal, 0)
+    content.Append(pane.Widget)
+    const panel = sideScroll()
+    const outer = sit.NewBox(.Vertical, 0)
+    outer.SetMarginEnd(16)
+    outer.SetMarginBottom(16)
+    sinty.ApplyViewEdge(outer)
+    outer.Append(panel)
+    pane.SetPanel(.Some(outer.AsWidget()))
+    pane.AttachBackBubble(shell)
+    discard stack.AddNamed(content, "main")
+    shell.SetContent(stack)
+    const search = shell.AddBubbleSearch(tasks.Tr("Search Tasks"), fn(typed String) void {
+        const query = texts.Trim(typed)
+        if text.Equal(query, currentQuery()) return
+        setQuery(query)
+        const window = openTasksWindow() else { return }
+        window.Refresh()
+    })
+    const addBubble = shell.AddBubbleIcon("list-add-symbolic", tasks.Tr("New Task (Ctrl+N)"), fn() void {
+        const window = openTasksWindow() else { return }
+        window.FocusAdd()
+    })
+    const moreBubble = shell.AddBubbleIcon("view-more-symbolic", tasks.Tr("List Options"), fn() void {
+        const window = openTasksWindow() else { return }
+        window.showMore()
+    })
+    const emptyTrashBubble = shell.AddBubbleText(tasks.Tr("Empty Trash"), host.Emitter(), windowCode())
+    discard emptyTrashBubble.OnClicked(fn() void {
+        const window = openTasksWindow() else { return }
+        window.confirmEmptyTrash()
+    })
+    const window = TasksWindow {
+        Shell = shell
+        sidebar = sidebar
+        stack = stack
+        body = body
+        list = list
+        animator = sinty.NewListAnimator(list)
+        scroll = scroll
+        empty = empty
+        heading = heading
+        subtitle = subtitle
+        statusBox = statusBox
+        statusLabel = statusLabel
+        statusButton = statusButton
+        entry = entry
+        previewRevealer = previewRevealer
+        preview = preview
+        focusBar = focusBar
+        pane = pane
+        panel = panel
+        search = search
+        addBubble = addBubble
+        moreBubble = moreBubble
+        emptyTrashBubble = emptyTrashBubble
+    }
+    tasksWindow.Edit(fn(&open Option<TasksWindow>) void capture(window) { open = .Some(window) })
+    window.installActions()
+    window.connect()
+    setView(lastView())
+    window.Refresh()
+    const problem = takeLoadError()
+    if problem != "" {
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(window, $problem) {
+            window.ShowError(tasks.Tr("Can't Read Your Tasks"), problem)
+            false
+        })
+    }
+    window
+}

@@ -1,0 +1,25 @@
+package main
+
+import sinty.collections as col
+import std.text
+
+/// Returns a copy of the text of a key, or fallback when the key is missing.
+fn mapText(map col.Map<String>, key String, fallback String) String {
+    var found = text.Copy(fallback)
+    discard map.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+    found
+}
+
+/// Returns the number of a key, or fallback when the key is missing.
+fn mapNumber(map col.Map<i32>, key String, fallback i32) i32 {
+    var found = fallback
+    discard map.Visit(key, fn(value i32) void capture(&found) { found = value })
+    found
+}
+
+/// Returns a separate map with copies of every text.
+fn copyTexts(map col.Map<String>) col.Map<String> {
+    var result = col.NewMap<String>()
+    map.Each(fn(key String, value String) void capture(&result) { result.Set(key, text.Copy(value)) })
+    result
+}

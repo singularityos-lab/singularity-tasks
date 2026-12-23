@@ -1,0 +1,367 @@
+package tasks
+
+import keyfile
+import sinty.collections as col
+import sinty.json as sjson
+import sit.gio
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+fn fixture(name String) String {
+    const content = fs.ReadTextSync("tests/fixtures/" + name, 1048576) else {
+        fail("a fixture is missing")
+        return ""
+    }
+    content
+}
+
+fn repeated(piece String, count i32) String {
+    var pieces = texts.NewList()
+    var index = 0
+    while index < count {
+        pieces.Append(text.Copy(piece))
+        index += 1
+    }
+    texts.Join(pieces, "")
+}
+
+fn shortLines(content String) bool {
+    const lines = texts.Split(texts.Replace(content, "\r\n", "\n"), 10)
+    var index = 0
+    while index < lines.Len() {
+        if text.ByteLen(lines.At(index)) > 75 return false
+        index += 1
+    }
+    true
+}
+
+test "values are escaped and long lines folded" {
+    expect(ICalEscape("a,b;c\\d\ne") == "a\\,b\\;c\\\\d\\ne")
+    expect(ICalUnescape("a\\,b\\;c\\\\d\\ne\\Nf") == "a,b;c\\d\ne\nf")
+    const parts = ICalSplitList("one,two\\,three, four")
+    expect(parts.Len() == 3 && col.TextAt(parts, 1) == "two,three" && col.TextAt(parts, 2) == " four")
+    const long = "SUMMARY:" + repeated("x", 70) + "éèà€☎ and more text that keeps going past the limit"
+    const folded = ICalFold(long)
+    expect(text.EndsWith(folded, "\r\n"))
+    expect(shortLines(folded))
+    const lines = ICalUnfold(folded)
+    expect(lines.Len() == 1 && col.TextAt(lines, 0) == long)
+    expect(ICalFold("SHORT:x") == "SHORT:x\r\n")
+    const mixed = ICalUnfold("A:1\n B\r\n\tC\r\nD:2\r\n\r\n")
+    expect(mixed.Len() == 2 && col.TextAt(mixed, 0) == "A:1BC" && col.TextAt(mixed, 1) == "D:2")
+    const p = ParseICalLine("ATTENDEE;CN=\"Doe; John\";ROLE=REQ:mailto:j@x.test")
+    expect(p.Name == "ATTENDEE" && p.Param("CN") == "Doe; John" && p.Param("ROLE") == "REQ" && p.Value == "mailto:j@x.test")
+    expect(seconds("-PT15M") == -900)
+    expect(seconds("-P1DT2H") == -93600)
+    expect(seconds("P1W") == 604800)
+    expect(seconds("PT0S") == 0)
+    expect(ParseICalDuration("15M").IsNone())
+    expect(ParseICalDuration("P1H").IsNone())
+    expect(ICalDurationBefore(15) == "-PT15M" && ICalDurationBefore(120) == "-PT2H" && ICalDurationBefore(2880) == "-P2D")
+}
+
+fn seconds(value String) i64 {
+    const read = ParseICalDuration(value) else { return 999999999 }
+    read
+}
+
+test "an iCalendar file is imported, and again without doubles" {
+    const sample = ParseICal(fixture("sample.ics"))
+    expect(sample.Name == "Home, Garden")
+    expect(sample.Items.Len() == 3)
+    const p = col.At(sample.Items, 0).Task.Clone()
+    expect(p.Uid == "todo-parent@example.com")
+    expect(p.Title == "Plant the tomatoes, peppers; and basil")
+    expect(
+        p.Notes ==
+        "Buy seeds first.\nThen water them every day, twice if it is hot outside. Remember the fertilizer: 20\\30 mix."
+    )
+    expect(sameTime(p.Due, at(2026, 9, 28)) && !p.DueHasTime)
+    expect(p.Priority == .High)
+    expect(p.Tags.Len() == 3 && col.TextAt(p.Tags, 0) == "garden" && col.TextAt(p.Tags, 2) == "spring,summer")
+    expect(p.Rrule == "FREQ=WEEKLY;BYDAY=SA;COUNT=4")
+    expect(p.Extra.Len() == 2 && col.TextAt(p.Extra, 0) == "X-EXAMPLE-COLOR:#00ff00" && col.TextAt(p.Extra, 1) == "LOCATION:Backyard")
+    expect(p.ReminderMinutes == 30 && p.ReminderAt.IsNone())
+    expect(p.Created.Same(utc(2026, 9, 1, 8, 0)))
+    expect(!p.Completed)
+    const c = col.At(sample.Items, 1).Task.Clone()
+    expect(c.ParentUid == p.Uid && c.Completed && c.Priority == .Medium)
+    expect(c.DueHasTime && sameTime(c.Due, utc(2026, 9, 27, 13, 0)))
+    expect(sameTime(c.CompletedAt, utc(2026, 9, 26, 12, 0)))
+    const third = col.At(sample.Items, 2).Task.Clone()
+    expect(third.Title == "Chiamare l'idraulico ☎" && third.Priority == .Low)
+    expect(sameTime(third.Due, utc(2026, 10, 1, 15, 30)))
+    expect(sameTime(third.ReminderAt, utc(2026, 10, 1, 15, 0)))
+    var s = NewTaskStore()
+    discard s.AddList("Existing")
+    expect(ImportICal(&s, sample, "sample") == 3)
+    expect(s.Lists.Len() == 2 && col.At(s.Lists, 1).Name == "Home, Garden")
+    const parent = given(s, p.Uid)
+    expect(parent.ListId == col.At(s.Lists, 1).Id && given(s, c.Uid).ParentUid == p.Uid)
+    discard s.Edit(parent.Key, fn(&item Todo) void { item.Title = "Changed locally" })
+    discard ImportICal(&s, ParseICal(fixture("sample.ics")), "sample")
+    expect(s.Tasks.Len() == 3 && s.Lists.Len() == 2)
+    expect(given(s, p.Uid).Title == "Plant the tomatoes, peppers; and basil")
+    const progress = s.Progress(given(s, p.Uid))
+    expect(progress.Done == 1 && progress.Total == 1)
+}
+
+test "an exported file reads back the same" {
+    var s = NewTaskStore()
+    discard ImportICal(&s, ParseICal(fixture("sample.ics")), "sample")
+    const list = col.At(s.Lists, 0)
+    const extra = s.AddTask(
+        list.Id,
+        "Timed reminder, with \"quotes\" and a very long title that surely needs folding at seventy-five octets ✓✓✓",
+        ""
+    )
+    setDue(&s, extra.Key, LocalMoment(2026, 10, 2, 18, 0), true)
+    discard s.Edit(extra.Key, fn(&item Todo) void {
+        item.ReminderMinutes = 90
+        item.Notes = "multi\nline; notes, with \\ backslash"
+    })
+    const written = ExportICal(s.InOrder(list.Id), s, list.Name, utc(2026, 9, 26, 10, 0))
+    expect(shortLines(written))
+    expect(text.StartsWith(written, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"))
+    expect(text.Contains(written, "RRULE:FREQ=WEEKLY;BYDAY=SA;COUNT=4\r\n"))
+    expect(text.Contains(written, "DUE;VALUE=DATE:20260928\r\n"))
+    expect(text.Contains(written, "DUE:20260927T130000Z\r\n"))
+    expect(text.Contains(written, "TRIGGER;RELATED=END:-PT90M\r\n"))
+    expect(text.Contains(written, "LOCATION:Backyard\r\n"))
+    expect(text.Contains(written, "CATEGORIES:garden,outdoor,spring\\,summer\r\n"))
+    expect(text.Contains(written, "RELATED-TO;RELTYPE=PARENT:todo-parent@example.com\r\n"))
+    const back = ParseICal(written)
+    expect(back.Name == "Home, Garden")
+    expect(back.Items.Len() == 4)
+    const bp = col.At(back.Items, 0).Task.Clone()
+    const op = given(s, bp.Uid)
+    expect(bp.Title == op.Title && bp.Notes == op.Notes && SameMoment(bp.Due, op.Due) && bp.DueHasTime == op.DueHasTime)
+    expect(bp.Tags.Len() == 3 && col.TextAt(bp.Tags, 2) == "spring,summer")
+    expect(bp.Rrule == op.Rrule && bp.Priority == op.Priority)
+    expect(bp.ReminderAt.IsSome() && SameMoment(bp.ReminderAt, op.ReminderTime()))
+    expect(bp.Extra.Len() == 2 && col.TextAt(bp.Extra, 1) == "LOCATION:Backyard")
+    expect(col.At(back.Items, 0).ListName == "Home, Garden")
+    const bc = col.At(back.Items, 1).Task.Clone()
+    expect(bc.Completed && bc.ParentUid == bp.Uid && SameMoment(bc.CompletedAt, given(s, bc.Uid).CompletedAt))
+    const timed = held(s, extra.Key)
+    const bx = col.At(back.Items, 3).Task.Clone()
+    expect(bx.Title == timed.Title && bx.Notes == timed.Notes && SameMoment(bx.Due, timed.Due) && bx.ReminderMinutes == 90)
+    expect(sameTime(col.At(back.Items, 2).Task.ReminderAt, utc(2026, 10, 1, 15, 0)))
+}
+
+fn ruleOf(value String) RepeatRule {
+    const rule = ParseRepeatRule(value) else {
+        fail("a rule was not read: " + value)
+        return newRepeatRule()
+    }
+    rule
+}
+
+test "repeat rules give the next date" {
+    const r = ruleOf("FREQ=WEEKLY;INTERVAL=2;BYDAY=FR,MO;COUNT=3")
+    expect(r.Frequency == .Weekly && r.Interval == 2 && r.Count == 3)
+    expect(r.Days.Len() == 2 && col.IntAt(r.Days, 0) == 1 && col.IntAt(r.Days, 1) == 5)
+    expect(r.ToText() == "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=3")
+    expect(sameTime(r.NextAfter(LocalMoment(2026, 10, 5, 9, 0)), LocalMoment(2026, 10, 9, 9, 0)))
+    expect(sameTime(r.NextAfter(LocalMoment(2026, 10, 9, 9, 0)), LocalMoment(2026, 10, 19, 9, 0)))
+    expect(r.Advanced().Count == 2)
+    expect(sameTime(ruleOf("RRULE:FREQ=DAILY").NextAfter(at(2026, 12, 31)), at(2027, 1, 1)))
+    expect(sameTime(ruleOf("FREQ=DAILY;INTERVAL=3").NextAfter(at(2026, 9, 30)), at(2026, 10, 3)))
+    expect(sameTime(ruleOf("FREQ=WEEKLY").NextAfter(at(2026, 9, 30)), at(2026, 10, 7)))
+    const weekdays = ruleOf("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+    expect(weekdays.IsWeekdays())
+    expect(sameTime(weekdays.NextAfter(LocalMoment(2026, 10, 2, 9, 0)), LocalMoment(2026, 10, 5, 9, 0)))
+    expect(sameTime(weekdays.NextAfter(at(2026, 10, 3)), at(2026, 10, 5)))
+    expect(sameTime(ruleOf("FREQ=MONTHLY").NextAfter(at(2026, 1, 31)), at(2026, 2, 28)))
+    expect(sameTime(ruleOf("FREQ=YEARLY").NextAfter(at(2028, 2, 29)), at(2029, 2, 28)))
+    expect(ruleOf("FREQ=DAILY;COUNT=1").NextAfter(at(2026, 9, 30)).IsNone())
+    const until = ruleOf("FREQ=DAILY;UNTIL=20261002")
+    expect(sameTime(until.NextAfter(LocalMoment(2026, 10, 1, 8, 0)), LocalMoment(2026, 10, 2, 8, 0)))
+    expect(until.NextAfter(LocalMoment(2026, 10, 2, 8, 0)).IsNone())
+    const odd = ruleOf("FREQ=MONTHLY;BYDAY=-1FR;WKST=SU")
+    expect(odd.Days.Len() == 0 && odd.ToText() == "FREQ=MONTHLY;BYDAY=-1FR;WKST=SU")
+    expect(ParseRepeatRule("").IsNone() && ParseRepeatRule("FREQ=SECONDLY").IsNone() && ParseRepeatRule("garbage").IsNone())
+    expect(ParseRepeatRule("FREQ=DAILY;INTERVAL=0").IsNone())
+    expect(DescribeRepeat("FREQ=DAILY") == "Every day")
+    expect(DescribeRepeat("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR") == "Every weekday")
+    expect(DescribeRepeat("FREQ=WEEKLY;INTERVAL=2") == "Every 2 weeks")
+    expect(DescribeRepeat("FREQ=WEEKLY;BYDAY=MO,FR") == "Every week on Monday and Friday")
+    expect(DescribeRepeat("FREQ=MONTHLY;COUNT=3") == "Every month, 3 times left")
+    expect(DescribeRepeat("FREQ=YEARLY;UNTIL=20301231") == "Every year, until 31 Dec 2030")
+}
+
+test "a repeat rule survives an iCalendar file and the task file" {
+    var s = NewTaskStore()
+    const list = s.AddList("Chores")
+    const bins = s.AddTask(list.Id, "Bins", "").Key
+    setDue(&s, bins, at(2026, 10, 1), false)
+    const rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=TH;UNTIL=20270101T000000Z"
+    discard s.Edit(bins, fn(&item Todo) void capture(rule) { item.Rrule = text.Copy(rule) })
+    const written = ExportICal(s.InOrder(list.Id), s, list.Name, utc(2026, 9, 30, 8, 0))
+    expect(text.Contains(written, "RRULE:" + rule + "\r\n"))
+    const back = ParseICal(written)
+    expect(back.Items.Len() == 1 && col.At(back.Items, 0).Task.Rrule == rule)
+    expect(ruleOf(col.At(back.Items, 0).Task.Rrule).ToText() == rule)
+    const again = DeserializeStore(SerializeStore(s)) else problem {
+        fail(problem)
+        return
+    }
+    expect(col.At(again.Tasks, 0).Rrule == rule)
+}
+
+struct focusCount {
+    events i32
+    logged i64
+    last FocusPhase
+    uid String
+
+    fn take(&self, &timer FocusTimer) void {
+        while true {
+            const event = timer.TakeEvent() else { return }
+            self.events += 1
+            self.logged += event.Seconds
+            self.last = event.Finished
+            self.uid = text.Copy(event.TaskUid)
+        }
+    }
+}
+
+test "the focus timer goes from focus to break to rest" {
+    var f = NewFocusTimer()
+    var seen = focusCount { events = 0 logged = 0 last = .Idle uid = "" }
+    const start i64 = 1000000
+    f.Start("abc", start)
+    expect(f.Phase == .Focus && f.Remaining(start) == 1500 && f.TaskUid == "abc")
+    f.Tick(start + 600)
+    seen.take(&f)
+    expect(f.Remaining(start + 600) == 900 && seen.events == 0)
+    f.Pause(start + 600)
+    expect(f.Remaining(start + 2000) == 900)
+    f.Tick(start + 2000)
+    expect(f.Phase == .Focus)
+    f.Resume(start + 2000)
+    expect(f.Remaining(start + 2100) == 800)
+    const off = f.Fraction(start + 2100) - 700.0 / 1500.0
+    expect(off < 0.000000001 && off > -0.000000001)
+    f.Tick(start + 2905)
+    seen.take(&f)
+    expect(seen.events == 1 && seen.last == .Focus && seen.uid == "abc" && seen.logged == 1500)
+    expect(f.Phase == .Break && f.Remaining(start + 2905) == 295)
+    f.Tick(start + 3200)
+    seen.take(&f)
+    expect(seen.events == 2 && seen.last == .Break && f.Phase == .Idle && f.TaskUid == "")
+    expect(seen.logged == 1500)
+    f.Start("xyz", start)
+    expect(f.Stop(start + 125) == 125)
+    seen.take(&f)
+    expect(seen.events == 3 && seen.uid == "xyz" && seen.logged == 1625 && !f.Running())
+    f.Start("late", start)
+    f.Tick(start + 1850)
+    seen.take(&f)
+    expect(f.Phase == .Idle && seen.events == 5)
+    expect(FocusClock(1500) == "25:00" && FocusClock(59) == "00:59" && FocusClock(3725) == "1:02:05")
+    expect(FocusSpent(30) == "30 seconds" && FocusSpent(1500) == "25 minutes")
+    expect(FocusSpent(3600) == "1 hour" && FocusSpent(4500) == "1 hour 15 minutes")
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Work").Id)
+    const key = s.AddTask(l, "Focus", "").Key
+    discard s.Edit(key, fn(&item Todo) void { item.FocusSeconds = 4500 })
+    const back = DeserializeStore(SerializeStore(s)) else problem {
+        fail(problem)
+        return
+    }
+    expect(col.At(back.Tasks, 0).FocusSeconds == 4500)
+}
+
+struct feedEvent {
+    id String
+    title String
+    description String
+    allDay bool
+    start Option<Moment>
+    end Option<Moment>
+}
+
+fn feedEvents(content String) col.Vec<feedEvent> {
+    var result = col.NewVec<feedEvent>()
+    const parsed = tree.Parse(content) else { return result }
+    var remaining = match parsed {
+        Array(found): $found
+        _: { return result }
+    }
+    while remaining.Len() > 0 {
+        const value = remaining.PopFront() else { break }
+        match value {
+            Object(found): {
+                var fields = found
+                result.Push(feedEvent {
+                    id = sjson.TakeText(&fields, "id", "")
+                    title = sjson.TakeText(&fields, "title", "")
+                    description = sjson.TakeText(&fields, "description", "")
+                    allDay = sjson.TakeBool(&fields, "all_day", false)
+                    start = ParseStoredDate(sjson.TakeText(&fields, "start_time", "")).At
+                    end = ParseStoredDate(sjson.TakeText(&fields, "end_time", "")).At
+                })
+            }
+            _: {}
+        }
+    }
+    result
+}
+
+fn calendarName(folder String) String {
+    const file = keyfile.Parse(readWhole(folder + "/calendars.ini"), keyfile.NoFlags()) else { return "" }
+    const name = file.String(CalendarFeedId(), "name") else { return "" }
+    name
+}
+
+fn feedChanged(store TaskStore, folder String, enabled bool) bool {
+    const changed = WriteCalendarFeed(store, folder, enabled) else problem {
+        fail(problem)
+        return false
+    }
+    changed
+}
+
+test "the due tasks become a calendar" {
+    var s = NewTaskStore()
+    const l = text.Copy(s.AddList("Work").Id)
+    const timed = s.AddTask(l, "Timed", "").Key
+    setDue(&s, timed, LocalMoment(2026, 10, 2, 17, 30), true)
+    discard s.Edit(timed, fn(&item Todo) void { item.Notes = "Bring slides" })
+    const b = s.AddTask(l, "All day", "")
+    setDue(&s, b.Key, at(2026, 10, 1), false)
+    const done = s.AddTask(l, "Done", "").Key
+    setDue(&s, done, at(2026, 10, 1), false)
+    discard s.SetCompleted(done, true, NowUtc())
+    const trashed = s.AddTask(l, "Trashed", "").Key
+    setDue(&s, trashed, at(2026, 10, 1), false)
+    s.Trash(trashed, NowUtc())
+    discard s.AddTask(l, "Undated", "")
+    const events = feedEvents(BuildCalendarFeed(s))
+    expect(events.Len() == 2)
+    discard events.Visit(0, fn(event feedEvent) void capture(b) {
+        expect(event.id == "task-" + b.Uid && event.title == "All day" && event.allDay)
+        expect(sameTime(event.start, at(2026, 10, 1)) && sameTime(event.end, at(2026, 10, 2)))
+    })
+    discard events.Visit(1, fn(event feedEvent) void {
+        expect(!event.allDay && text.EndsWith(event.description, "Bring slides"))
+        expect(sameTime(event.start, LocalMoment(2026, 10, 2, 17, 30)) && sameTime(event.end, LocalMoment(2026, 10, 2, 18, 0)))
+    })
+    const folder = scratchPath("calendar")
+    expect(feedChanged(s, folder, true))
+    expect(!feedChanged(s, folder, true))
+    const file = folder + "/" + CalendarFeedFile()
+    expect(gio.FileTest(file, gio.FileTestExists()))
+    expect(calendarName(folder) == "Tasks")
+    const names = folder + "/calendars.ini"
+    expect(writeWhole(names, texts.Replace(readWhole(names), "name=Tasks", "name=Renamed"), 0, 438) == "")
+    setDue(&s, b.Key, at(2026, 10, 3), false)
+    expect(feedChanged(s, folder, true))
+    expect(calendarName(folder) == "Renamed")
+    discard feedChanged(s, folder, false)
+    expect(!gio.FileTest(file, gio.FileTestExists()))
+    discard fs.RemoveTree(folder, 1000, 10)
+}

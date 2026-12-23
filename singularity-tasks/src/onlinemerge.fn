@@ -1,0 +1,125 @@
+package main
+
+import sinty.collections as col
+import sinty.services as services
+import sit.gio as gio
+import std.format
+import std.text
+import tasks
+import texts
+
+fn copyLines(from services.Component, &to services.Component, name String) void {
+    to.Remove(name)
+    from.GetLines(name).Each(fn(index i32, line services.ContentLine) void capture(&to) {
+        discard index
+        to.Lines.Push(line.Clone())
+    })
+}
+
+fn mergeParent(from services.Component, &to services.Component) void {
+    var kept = col.NewVec<services.ContentLine>()
+    to.Lines.Each(fn(index i32, line services.ContentLine) void capture(&kept) {
+        discard index
+        const kind = match line.Param("RELTYPE") {
+            Some(value): gio.Utf8Strup(value)
+            None: ""
+        }
+        if line.Name != "RELATED-TO" || (kind != "" && kind != "PARENT") { kept.Push(line.Clone()) }
+    })
+    from.GetLines("RELATED-TO").Each(fn(index i32, line services.ContentLine) void capture(&kept) {
+        discard index
+        kept.Push(line.Clone())
+    })
+    to.Lines = kept
+}
+
+fn mergeAlarms(from services.Component, &to services.Component) void {
+    var children = col.NewVec<services.Component>()
+    to.Children.Each(fn(index i32, child services.Component) void capture(&children) {
+        discard index
+        if child.Name != "VALARM" { children.Push(child.Clone()) }
+    })
+    from.Children.Each(fn(index i32, child services.Component) void capture(&children) {
+        discard index
+        if child.Name == "VALARM" { children.Push(child.Clone()) }
+    })
+    to.Children = children
+}
+
+fn mergeTodo(from services.Component, &todo services.Component, before tasks.Todo, item tasks.Todo) void {
+    if before.Title != item.Title { copyLines(from, &todo, "SUMMARY") }
+    if before.Notes != item.Notes { copyLines(from, &todo, "DESCRIPTION") }
+    if !tasks.SameMoment(before.Due, item.Due) || before.DueHasTime != item.DueHasTime { copyLines(from, &todo, "DUE") }
+    if tasks.PriorityValue(before.Priority) != tasks.PriorityValue(item.Priority) { copyLines(from, &todo, "PRIORITY") }
+    if before.TagsText() != item.TagsText() { copyLines(from, &todo, "CATEGORIES") }
+    if before.Completed != item.Completed || !tasks.SameMoment(before.CompletedAt, item.CompletedAt) {
+        copyLines(from, &todo, "STATUS")
+        copyLines(from, &todo, "PERCENT-COMPLETE")
+        copyLines(from, &todo, "COMPLETED")
+    }
+    if before.Rrule != item.Rrule { copyLines(from, &todo, "RRULE") }
+    if before.ParentUid != item.ParentUid { mergeParent(from, &todo) }
+    if before.ReminderMinutes != item.ReminderMinutes || !tasks.SameMoment(before.ReminderAt, item.ReminderAt) {
+        mergeAlarms(from, &todo)
+    }
+    copyLines(from, &todo, "LAST-MODIFIED")
+    copyLines(from, &todo, "DTSTAMP")
+    if todo.GetLine("SEQUENCE").IsSome() {
+        const written = texts.ParseUnsigned(todo.GetValue("SEQUENCE"), 10, 31) else { 0 }
+        setValueInPlace(&todo, "SEQUENCE", format.U64(written + 1))
+    }
+}
+
+fn setValueInPlace(&part services.Component, name String, value String) void {
+    var index = 0
+    while index < part.Lines.Len() {
+        var found = false
+        part.Lines.Edit(index, fn(&line services.ContentLine) void capture(name, value, &found) {
+            if !text.Equal(line.Name, name) return
+            line.Value = text.Copy(value)
+            found = true
+        })
+        if found return
+        index += 1
+    }
+}
+
+/// Writes a task for its account and keeps every property the server sent that the app does not change.
+fn mergeOnlineTask(original String, before Option<tasks.Todo>, item tasks.Todo, store tasks.TaskStore) String {
+    var single = col.NewVec<tasks.Todo>()
+    single.Push(item.Clone())
+    const written = tasks.ExportICal(single, store, "", tasks.NowUtc())
+    const generatedFound = services.ComponentParse(written) else { return written }
+    var generated = $generatedFound
+    const madeFound = generated.GetChild("VTODO") else { return written }
+    var made = $madeFound
+    made.Remove(tasks.ICalListProperty())
+    const fresh = made.Clone()
+    replaceTodo(&generated, fresh)
+    if before.IsNone() || original == "" return generated.ToText()
+    const rootFound = services.ComponentParse(original) else { return generated.ToText() }
+    var root = $rootFound
+    const todoFound = root.GetChild("VTODO") else { return generated.ToText() }
+    var todo = $todoFound
+    match before {
+        Some(known): mergeTodo(fresh, &todo, known, item)
+        None: {}
+    }
+    replaceTodo(&root, todo)
+    root.ToText()
+}
+
+fn replaceTodo(&root services.Component, todo services.Component) void {
+    var children = col.NewVec<services.Component>()
+    var placed = false
+    root.Children.Each(fn(index i32, child services.Component) void capture(&children, &placed, todo) {
+        discard index
+        if child.Name == "VTODO" && !placed {
+            placed = true
+            children.Push(todo.Clone())
+            return
+        }
+        children.Push(child.Clone())
+    })
+    root.Children = children
+}

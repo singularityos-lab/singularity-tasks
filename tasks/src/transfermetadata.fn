@@ -1,0 +1,79 @@
+package tasks
+
+import sinty.collections as col
+import std.text
+import xdg
+
+/// What an online account cannot keep about the tasks moved to it.
+struct TransferMetadata {
+    saved TaskStore
+    path String
+
+    /// Reads what was kept and returns what went wrong, or empty.
+    fn Load(&self) String {
+        const read = LoadStore(self.path) else problem { return problem }
+        const store = read else { return "" }
+        self.saved = store
+        ""
+    }
+
+    /// Keeps a task as it is now.
+    fn Remember(&self, item Todo) void {
+        const known = self.indexOf(item.ListId, item.Uid)
+        if known >= 0 { discard self.saved.Tasks.RemoveAt(known) }
+        if self.saved.ListIndex(item.ListId) < 0 { self.saved.Lists.Push(NewTaskList(item.ListId, "")) }
+        self.saved.Tasks.Push(item.Clone())
+    }
+
+    fn indexOf(self, listId String, uid String) i32 {
+        var found = -1
+        self.saved.Tasks.Each(fn(index i32, item Todo) void capture(&found, listId, uid) {
+            if found < 0 && text.Equal(item.Uid, uid) && text.Equal(item.ListId, listId) { found = index }
+        })
+        found
+    }
+
+    /// Writes what is kept and returns what went wrong, or empty.
+    fn Save(self) String { SaveStore(self.path, self.saved) }
+
+    /// Gives a task what was kept about it and tells whether there was anything.
+    fn Restore(self, &item Todo) bool {
+        const index = self.indexOf(item.ListId, item.Uid)
+        if index < 0 return false
+        const old = col.At(self.saved.Tasks, index)
+        item.Rrule = text.Copy(old.Rrule)
+        item.ReminderMinutes = old.ReminderMinutes
+        item.ReminderAt = old.ReminderAt
+        item.Reminded = old.Reminded
+        item.Priority = old.Priority
+        item.Tags = col.CloneTexts(old.Tags)
+        item.Extra = col.CloneTexts(old.Extra)
+        item.FocusSeconds = old.FocusSeconds
+        item.Position = old.Position
+        item.Expanded = old.Expanded
+        item.Created = old.Created
+        const due = item.Due else { return true }
+        const kept = old.Due else { return true }
+        if due.DateKey() == kept.DateKey() {
+            item.Due = .Some(kept)
+            item.DueHasTime = old.DueHasTime
+        }
+        true
+    }
+
+    /// Keeps the tasks of a store it already knows as they are now, and returns what went wrong, or empty.
+    fn Update(&self, store TaskStore) String {
+        var index = 0
+        while index < store.Tasks.Len() {
+            const item = col.At(store.Tasks, index)
+            index += 1
+            if self.indexOf(item.ListId, item.Uid) >= 0 && store.IsOnline(item) { self.Remember(item) }
+        }
+        self.Save()
+    }
+}
+
+/// Opens what is kept about the tasks moved to accounts; Load reads it.
+fn NewTransferMetadata() TransferMetadata {
+    TransferMetadata { saved = NewTaskStore() path = xdg.DataHome() + "/singularity/tasks/transfer-metadata.json" }
+}

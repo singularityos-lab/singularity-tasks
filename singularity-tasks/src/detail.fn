@@ -1,0 +1,753 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.text
+import tasks
+import texts
+
+/// The panel that shows and changes one task.
+struct TaskDetail {
+    Root sit.Box
+    Key u64
+    window TasksWindow
+    titles sit.Stack
+    entry sit.Entry
+
+    /// Turns the title into a field and starts typing in it.
+    fn FocusTitle(self) void {
+        self.titles.SetVisibleChildName("entry")
+        discard self.entry.GrabFocus()
+    }
+}
+
+fn reminderChoices() col.Vec<i32> {
+    var choices = col.NewVec<i32>()
+    choices.Push(-1)
+    choices.Push(0)
+    choices.Push(5)
+    choices.Push(15)
+    choices.Push(30)
+    choices.Push(60)
+    choices.Push(1440)
+    choices
+}
+
+fn iconRow(title String, subtitle String, icon String) sinty.ActionRow {
+    const row = sinty.NewActionRow(title, subtitle)
+    if icon != "" { row.SetIconName(icon) }
+    row
+}
+
+fn copyList(items texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < items.Len() {
+        copied.Append(text.Copy(items.At(index)))
+        index += 1
+    }
+    copied
+}
+
+fn choiceRow(title String, icon String, items texts.List, current String, $pick fn(String) void) sinty.ActionRow {
+    const row = iconRow(title, "", icon)
+    const drop = sinty.NewChoiceButtonFromStrings(items)
+    drop.Button.SetValign(.Center)
+    const options = copyList(items)
+    var index = 0
+    var place u32 = 0
+    while index < items.Len() {
+        if text.Equal(items.At(index), current) { drop.SetSelected(place) }
+        index += 1
+        place += 1
+    }
+    drop.OnSelected(fn(chosen u32) void capture($options, $pick) {
+        const at = i32.From(chosen) else { return }
+        if at < options.Len() { pick(options.At(at)) }
+    })
+    row.AddSuffix(drop.Button)
+    row
+}
+
+fn dayStart(moment tasks.Moment, hour i32, minute i32) tasks.Moment {
+    const day = moment.Local().GetYmd()
+    tasks.LocalMoment(day.Year, day.Month, day.Day, hour, minute)
+}
+
+fn showLater(window TasksWindow, key u64) void {
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(window, key) {
+        window.ShowTask(key)
+        false
+    })
+}
+
+fn applyDue(window TasksWindow, key u64, day Option<tasks.Moment>) void {
+    editTask(key, fn(&item tasks.Todo) void capture(day) {
+        item.Reminded = 0
+        const chosen = day else {
+            item.Due = .None
+            item.DueHasTime = false
+            if item.ReminderAt.IsNone() { item.ReminderMinutes = -1 }
+            return
+        }
+        var hour = 0
+        var minute = 0
+        if item.DueHasTime {
+            match item.Due {
+                Some(old): {
+                    hour = old.Local().GetHour()
+                    minute = old.Local().GetMinute()
+                }
+                None: {}
+            }
+        }
+        item.Due = .Some(dayStart(chosen, hour, minute))
+    })
+    window.TaskEdited(key, true)
+    showLater(window, key)
+}
+
+fn datePopover(window TasksWindow, item tasks.Todo) sit.Popover {
+    const key = item.Key
+    const popover = sit.NewPopover()
+    const box = sit.NewBox(.Vertical, 8)
+    box.SetMarginTop(8)
+    box.SetMarginBottom(8)
+    box.SetMarginStart(8)
+    box.SetMarginEnd(8)
+    const quick = sit.NewBox(.Horizontal, 6)
+    quick.SetHomogeneous(true)
+    const names = [tasks.Tr("Today"), tasks.Tr("Tomorrow"), tasks.Tr("Next Week")]
+    const offsets = [0, 1, 7]
+    var index usize = 0
+    while index < len(offsets) {
+        const offset = offsets[index]
+        const button = sit.NewButtonWithLabel(names[index])
+        index += 1
+        button.AddCssClass("pill")
+        discard button.OnClicked(fn() void capture(window, popover, key, offset) {
+            popover.Popdown()
+            applyDue(window, key, .Some(tasks.NowLocal().AddDays(offset)))
+        })
+        quick.Append(button)
+    }
+    box.Append(quick)
+    const calendar = sit.NewCalendar()
+    match item.Due {
+        Some(due): {
+            const day = due.Local().GetYmd()
+            calendar.SelectDay(day.Year, day.Month - 1, day.Day)
+        }
+        None: {}
+    }
+    discard calendar.OnDaySelected(fn() void capture(window, popover, calendar, key) {
+        popover.Popdown()
+        const chosen = tasks.LocalMoment(calendar.GetYear(), calendar.GetMonth() + 1, calendar.GetDay(), 0, 0)
+        applyDue(window, key, .Some(chosen))
+    })
+    box.Append(calendar)
+    if item.Due.IsSome() {
+        const clear = sit.NewButtonWithLabel(tasks.Tr("Remove Date"))
+        clear.AddCssClass("flat")
+        discard clear.OnClicked(fn() void capture(window, popover, key) {
+            popover.Popdown()
+            applyDue(window, key, .None)
+        })
+        box.Append(clear)
+    }
+    popover.SetChild(box)
+    popover
+}
+
+fn appendTitle(top sit.Box, window TasksWindow, item tasks.Todo, locked bool) TaskDetail {
+    const key = item.Key
+    const entry = sit.NewEntry()
+    entry.SetText(item.Title)
+    entry.SetPlaceholderText(tasks.Tr("Task Title"))
+    entry.SetHexpand(true)
+    entry.SetEditable(!locked)
+    entry.AddCssClass("tasks-detail-title")
+    const label = sit.NewLabel(shownTitle(item, tasks.Tr("Task Title")))
+    label.SetXalign(0.0)
+    label.SetWrap(true)
+    label.SetWrapMode(.WordChar)
+    label.SetHexpand(true)
+    label.AddCssClass("tasks-detail-title")
+    if item.Title == "" { label.AddCssClass("dim-label") }
+    const titles = sit.NewStack()
+    titles.SetHexpand(true)
+    titles.SetVhomogeneous(false)
+    titles.SetInterpolateSize(true)
+    discard titles.AddNamed(label, "label")
+    discard titles.AddNamed(entry, "entry")
+    titles.SetVisibleChildName(if item.Title == "" && !locked { "entry" } else { "label" })
+    discard entry.OnChanged(fn() void capture(window, entry, label, key) {
+        const typed = entry.GetText()
+        editTask(key, fn(&changed tasks.Todo) void capture(typed) { changed.Title = text.Copy(typed) })
+        label.SetLabel(if typed != "" { text.Copy(typed) } else { tasks.Tr("Task Title") })
+        if typed == "" { label.AddCssClass("dim-label") } else { label.RemoveCssClass("dim-label") }
+        window.TaskEdited(key, false)
+    })
+    discard entry.OnActivate(fn() void capture(titles) { titles.SetVisibleChildName("label") })
+    const leave = sit.NewEventControllerFocus()
+    discard leave.OnLeave(fn() void capture(titles) { titles.SetVisibleChildName("label") })
+    entry.AddController(leave)
+    const detail = TaskDetail { Root = top Key = key window = window titles = titles entry = entry }
+    if !locked {
+        const click = sit.NewGestureClick()
+        discard click.OnReleased(fn(presses i32, x f64, y f64) void capture(detail) {
+            discard presses
+            discard x
+            discard y
+            detail.FocusTitle()
+        })
+        label.AddController(click)
+    }
+    top.Append(titles)
+    detail
+}
+
+fn appendTop(root sit.Box, window TasksWindow, item tasks.Todo, locked bool) TaskDetail {
+    const key = item.Key
+    const top = sit.NewBox(.Horizontal, 8)
+    const check = sit.NewCheckButton()
+    check.SetActive(item.Completed)
+    check.SetValign(.Center)
+    check.AddCssClass("tasks-check")
+    check.SetTooltipText(tasks.Tr("Done"))
+    check.SetSensitive(!item.Trashed() && !locked)
+    discard check.OnToggled(fn() void capture(window, check, key) {
+        const current = taskAt(key) else { return }
+        if check.GetActive() != current.Completed { window.SetDone(key, check.GetActive()) }
+    })
+    top.Append(check)
+    const detail = appendTitle(top, window, item, locked)
+    const close = sit.NewButtonFromIconName("window-close-symbolic")
+    close.AddCssClass("flat")
+    close.AddCssClass("circular")
+    close.SetValign(.Center)
+    close.SetTooltipText(tasks.Tr("Close"))
+    discard close.OnClicked(fn() void capture(window) { window.CloseDetail() })
+    top.Append(close)
+    root.Append(top)
+    TaskDetail { Root = root Key = key window = window titles = detail.titles entry = detail.entry }
+}
+
+fn appendParent(root sit.Box, window TasksWindow, item tasks.Todo) void {
+    const parent = parentOf(item) else { return }
+    const up = sit.NewButtonWithLabel(i18n.Fill1(tasks.Tr("Part of %s"), shownTitle(parent, tasks.Tr("Untitled Task"))))
+    up.AddCssClass("flat")
+    up.AddCssClass("tasks-parent-link")
+    up.SetHalign(.Start)
+    const above = parent.Key
+    discard up.OnClicked(fn() void capture(window, above) { window.ShowTask(above) })
+    root.Append(up)
+}
+
+fn appendNotes(root sit.Box, window TasksWindow, item tasks.Todo, locked bool) void {
+    const key = item.Key
+    const frame = sit.NewScrolledWindow()
+    frame.SetPolicy(.Never, .Automatic)
+    frame.SetMinContentHeight(96)
+    frame.SetMaxContentHeight(240)
+    frame.SetPropagateNaturalHeight(true)
+    frame.AddCssClass("tasks-notes")
+    const notes = sit.NewTextView()
+    notes.SetWrapMode(.WordChar)
+    const buffer = notes.GetBuffer()
+    buffer.SetText(item.Notes, -1)
+    notes.SetAcceptsTab(false)
+    notes.SetEditable(!locked)
+    notes.SetTopMargin(10)
+    notes.SetBottomMargin(10)
+    notes.SetLeftMargin(12)
+    notes.SetRightMargin(12)
+    notes.UpdateProperty(.Label, sit.AccessibleString(tasks.Tr("Notes")))
+    discard buffer.OnChanged(fn() void capture(window, buffer, key) {
+        const typed = sit.TextBufferText(buffer)
+        editTask(key, fn(&changed tasks.Todo) void capture(typed) { changed.Notes = text.Copy(typed) })
+        window.TaskEdited(key, false)
+    })
+    frame.SetChild(notes)
+    const hint = sit.NewLabel(tasks.Tr("Notes"))
+    hint.SetXalign(0.0)
+    hint.AddCssClass("tasks-panel-heading")
+    root.Append(hint)
+    root.Append(frame)
+}
+
+fn appendTimeRows(group sinty.PreferencesGroup, window TasksWindow, item tasks.Todo, due tasks.Moment) void {
+    const key = item.Key
+    const timed = sinty.NewSwitchRow(tasks.Tr("At a Set Time"), "", item.DueHasTime)
+    group.AddRow(timed.AsWidget())
+    const row = iconRow(tasks.Tr("Time"), "", "alarm-symbolic")
+    const picker = sinty.NewTimePicker(due.Format("%H:%M"))
+    row.AddSuffix(picker.AsWidget())
+    row.Row.SetVisible(item.DueHasTime)
+    group.AddRow(row.Row)
+    timed.OnActiveChanged(fn() void capture(window, timed, row, picker, key) {
+        const active = timed.Active()
+        editTask(key, fn(&changed tasks.Todo) void capture(active) {
+            const old = changed.Due else { return }
+            changed.Due = .Some(dayStart(old, if active { 9 } else { 0 }, 0))
+        })
+        if active { picker.SetTime("09:00") }
+        editTask(key, fn(&changed tasks.Todo) void capture(active) {
+            changed.DueHasTime = active
+            changed.Reminded = 0
+        })
+        row.Row.SetVisible(active)
+        window.TaskEdited(key, true)
+    })
+    picker.OnChanged(fn() void capture(window, picker, key) {
+        editTask(key, fn(&changed tasks.Todo) void capture(picker) {
+            const old = changed.Due else { return }
+            changed.Due = .Some(dayStart(old, picker.Hour(), picker.Minute()))
+            changed.Reminded = 0
+        })
+        window.TaskEdited(key, true)
+    })
+}
+
+fn appendReminder(group sinty.PreferencesGroup, window TasksWindow, item tasks.Todo, now tasks.Moment) void {
+    const key = item.Key
+    var labels = texts.NewList()
+    var current = tasks.FormatReminderChoice(item.ReminderMinutes)
+    var custom = ""
+    if item.ReminderAt.IsSome() {
+        custom = i18n.Fill1(tasks.Tr("At %s"), tasks.FormatMoment(item.ReminderAt, now))
+        labels.Append(text.Copy(custom))
+        current = text.Copy(custom)
+    }
+    reminderChoices().Each(fn(index i32, minutes i32) void capture(&labels) {
+        discard index
+        labels.Append(tasks.FormatReminderChoice(minutes))
+    })
+    const row = choiceRow(tasks.Tr("Remind Me"), "alarm-symbolic", labels, current, fn(chosen String) void capture(window, key, $custom) {
+        if text.Equal(chosen, custom) return
+        editTask(key, fn(&changed tasks.Todo) void capture(chosen) {
+            const choices = reminderChoices()
+            var index = 0
+            while index < choices.Len() {
+                const minutes = col.IntAt(choices, index)
+                index += 1
+                if text.Equal(tasks.FormatReminderChoice(minutes), chosen) {
+                    changed.ReminderMinutes = minutes
+                    changed.ReminderAt = .None
+                    changed.Reminded = 0
+                }
+            }
+        })
+        window.TaskEdited(key, true)
+    })
+    if item.Due.IsNone() && item.ReminderAt.IsNone() {
+        row.Row.SetSensitive(false)
+        row.SetSubtitle(tasks.Tr("Set a due date first"))
+    }
+    group.AddRow(row.Row)
+}
+
+fn currentRepeat(item tasks.Todo) String {
+    if item.Rrule == "" return tasks.Tr("Never")
+    const rule = tasks.ParseRepeatRule(item.Rrule) else { return text.Copy(item.Rrule) }
+    if rule.IsWeekdays() return tasks.Tr("Every Weekday")
+    match rule.Frequency {
+        Daily: tasks.Tr("Every Day")
+        Weekly: tasks.Tr("Every Week")
+        Monthly: tasks.Tr("Every Month")
+        _: tasks.Tr("Every Year")
+    }
+}
+
+fn chosenRule(rrule String, chosen String) Option<tasks.RepeatRule> {
+    const parsed = tasks.ParseRepeatRule(rrule) else { return chosenFrom(tasks.NewRepeatRule(.Daily), chosen) }
+    chosenFrom($parsed, chosen)
+}
+
+fn chosenFrom($base tasks.RepeatRule, chosen String) Option<tasks.RepeatRule> {
+    var rule = base
+    rule.Days = col.NewVec<i32>()
+    rule.Interval = 1
+    if text.Equal(chosen, tasks.Tr("Every Day")) {
+        rule.Frequency = .Daily
+        return .Some($rule)
+    }
+    if text.Equal(chosen, tasks.Tr("Every Week")) {
+        rule.Frequency = .Weekly
+        return .Some($rule)
+    }
+    if text.Equal(chosen, tasks.Tr("Every Month")) {
+        rule.Frequency = .Monthly
+        return .Some($rule)
+    }
+    if text.Equal(chosen, tasks.Tr("Every Year")) {
+        rule.Frequency = .Yearly
+        return .Some($rule)
+    }
+    if !text.Equal(chosen, tasks.Tr("Every Weekday")) return .None
+    rule.Frequency = .Weekly
+    var day = 1
+    while day <= 5 {
+        rule.Days.Push(day)
+        day += 1
+    }
+    .Some($rule)
+}
+
+fn pickRepeat(window TasksWindow, key u64, chosen String) void {
+    const item = taskAt(key) else { return }
+    if text.Equal(chosen, currentRepeat(item)) return
+    var rrule = ""
+    if !text.Equal(chosen, tasks.Tr("Never")) {
+        const rule = chosenRule(item.Rrule, chosen) else { return }
+        rrule = rule.ToText()
+    }
+    editTask(key, fn(&changed tasks.Todo) void capture(rrule) {
+        changed.Rrule = text.Copy(rrule)
+        if rrule == "" || changed.Due.IsSome() return
+        changed.Due = .Some(dayStart(tasks.NowLocal(), 0, 0))
+        changed.DueHasTime = false
+    })
+    window.TaskEdited(key, true)
+    showLater(window, key)
+}
+
+fn changeRule(window TasksWindow, row sinty.ActionRow, key u64, change fn(&tasks.RepeatRule) void) void {
+    const item = taskAt(key) else { return }
+    const parsed = tasks.ParseRepeatRule(item.Rrule) else { return }
+    var rule = parsed
+    change(&rule)
+    const written = rule.ToText()
+    editTask(key, fn(&changed tasks.Todo) void capture(written) { changed.Rrule = text.Copy(written) })
+    row.SetSubtitle(rule.Describe())
+    window.TaskEdited(key, false)
+}
+
+fn repeatUnit(frequency tasks.RepeatFrequency) String {
+    match frequency {
+        Daily: tasks.Tr("Days")
+        Weekly: tasks.Tr("Weeks")
+        Monthly: tasks.Tr("Months")
+        _: tasks.Tr("Years")
+    }
+}
+
+fn holdsDay(days col.Vec<i32>, day i32) bool {
+    var index = 0
+    while index < days.Len() {
+        if col.IntAt(days, index) == day return true
+        index += 1
+    }
+    false
+}
+
+fn withDay(days col.Vec<i32>, day i32, held bool) col.Vec<i32> {
+    var kept = col.NewVec<i32>()
+    var each = 1
+    while each <= 7 {
+        const wanted = if each == day { held } else { holdsDay(days, each) }
+        if wanted { kept.Push(each) }
+        each += 1
+    }
+    kept
+}
+
+fn firstLetters(value String, count i32) String {
+    var end u64 = 0
+    var taken = 0
+    while taken < count && end < text.ByteLen(value) {
+        const width = texts.RuneAt(value, end).Width
+        end += width
+        taken += 1
+    }
+    texts.Slice(value, 0, end)
+}
+
+fn dayButton(window TasksWindow, row sinty.ActionRow, item tasks.Todo, rule tasks.RepeatRule, day i32) sit.ToggleButton {
+    const key = item.Key
+    const name = tasks.RepeatDayName(day)
+    const button = sit.NewToggleButtonWithLabel(firstLetters(name, 2))
+    button.AddCssClass("flat")
+    button.AddCssClass("circular")
+    button.AddCssClass("tasks-day")
+    button.SetTooltipText(name)
+    button.SetActive(holdsDay(rule.Days, day))
+    button.SetSensitive(!item.Trashed())
+    discard button.OnToggled(fn() void capture(window, row, button, key, day) {
+        const held = button.GetActive()
+        changeRule(window, row, key, fn(&changed tasks.RepeatRule) void capture(day, held) {
+            const days = withDay(changed.Days, day, held)
+            changed.Days = days
+        })
+    })
+    button
+}
+
+fn appendRepeat(group sinty.PreferencesGroup, window TasksWindow, item tasks.Todo) void {
+    const key = item.Key
+    const parsed = tasks.ParseRepeatRule(item.Rrule)
+    var items = texts.NewList()
+    items.Append(tasks.Tr("Never"))
+    items.Append(tasks.Tr("Every Day"))
+    items.Append(tasks.Tr("Every Weekday"))
+    items.Append(tasks.Tr("Every Week"))
+    items.Append(tasks.Tr("Every Month"))
+    items.Append(tasks.Tr("Every Year"))
+    if parsed.IsNone() && item.Rrule != "" { items.Append(text.Copy(item.Rrule)) }
+    const row = choiceRow(tasks.Tr("Repeat"), "media-playlist-repeat-symbolic", items, currentRepeat(item), fn(chosen String) void capture(window, key) {
+        pickRepeat(window, key, chosen)
+    })
+    row.Row.SetSensitive(!item.Trashed())
+    group.AddRow(row.Row)
+    const rule = parsed else {
+        row.SetSubtitle(if item.Rrule != "" { tasks.Tr("Kept as imported") } else { "" })
+        return
+    }
+    row.SetSubtitle(rule.Describe())
+    if rule.IsWeekdays() return
+    const interval = sinty.NewSpinRow(tasks.Tr("Every"), repeatUnit(rule.Frequency), 1.0, 99.0, 1.0, f64.From(rule.Interval))
+    interval.Row.SetSensitive(!item.Trashed())
+    group.AddRow(interval.Row)
+    const spin = interval.Spin
+    discard spin.OnValueChanged(fn() void capture(window, row, spin, key) {
+        const every = spin.GetValueAsInt()
+        changeRule(window, row, key, fn(&changed tasks.RepeatRule) void capture(every) { changed.Interval = every })
+    })
+    const weekly = match rule.Frequency {
+        Weekly: true
+        _: false
+    }
+    if !weekly return
+    const onRow = sinty.NewActionRow(tasks.Tr("On"), "")
+    const days = sit.NewBox(.Horizontal, 0)
+    days.SetValign(.Center)
+    var day = 1
+    while day <= 7 {
+        days.Append(dayButton(window, row, item, rule, day))
+        day += 1
+    }
+    onRow.AddSuffix(days)
+    group.AddRow(onRow.Row)
+}
+
+fn appendWhen(root sit.Box, window TasksWindow, item tasks.Todo, locked bool, now tasks.Moment) void {
+    const group = sinty.NewPreferencesGroup(tasks.Tr("When"))
+    const row = iconRow(tasks.Tr("Due"), "", "x-office-calendar-symbolic")
+    const button = sit.NewMenuButton()
+    match item.Due {
+        Some(due): button.SetLabel(tasks.FormatDay(due, now))
+        None: button.SetLabel(tasks.Tr("No Date"))
+    }
+    button.SetValign(.Center)
+    button.SetPopover(datePopover(window, item))
+    row.AddSuffix(button)
+    row.OnActivated(fn() void capture(button) { button.Popup() })
+    group.AddRow(row.Row)
+    match item.Due {
+        Some(due): appendTimeRows(group, window, item, due)
+        None: {}
+    }
+    appendReminder(group, window, item, now)
+    appendRepeat(group, window, item)
+    group.SetSensitive(!locked)
+    root.Append(group.Root)
+}
+
+fn listRow(window TasksWindow, item tasks.Todo) sinty.ActionRow {
+    const key = item.Key
+    var names = texts.NewList()
+    everyList().Each(fn(index i32, list tasks.TaskList) void capture(&names) {
+        discard index
+        if !list.ReadOnly { names.Append(list.Label()) }
+    })
+    const current = match listAt(item.ListId) {
+        Some(list): list.Label()
+        None: ""
+    }
+    choiceRow(tasks.Tr("List"), "view-list-symbolic", names, current, fn(chosen String) void capture(window, key) {
+        const lists = everyList()
+        var index = 0
+        while index < lists.Len() {
+            const list = col.At(lists, index)
+            index += 1
+            if !list.ReadOnly && text.Equal(list.Label(), chosen) {
+                window.MoveToList(key, list.Id)
+                return
+            }
+        }
+    })
+}
+
+fn appendDetails(root sit.Box, window TasksWindow, item tasks.Todo, home Option<tasks.TaskList>, locked bool) void {
+    const key = item.Key
+    const group = sinty.NewPreferencesGroup("")
+    var levels = texts.NewList()
+    var level = 0
+    while level <= 3 {
+        levels.Append(tasks.PriorityLabel(tasks.PriorityOf(i64.From(level))))
+        level += 1
+    }
+    const priority = choiceRow(tasks.Tr("Priority"), "tasks-priority-symbolic", levels, tasks.PriorityLabel(item.Priority), fn(chosen String) void capture(window, key) {
+        var each = 0
+        while each <= 3 {
+            const candidate = tasks.PriorityOf(i64.From(each))
+            each += 1
+            if text.Equal(tasks.PriorityLabel(candidate), chosen) {
+                editTask(key, fn(&changed tasks.Todo) void capture(candidate) { changed.Priority = candidate })
+            }
+        }
+        window.TaskEdited(key, true)
+    })
+    group.AddRow(priority.Row)
+    const tags = sinty.NewEntryRow(tasks.Tr("Tags"), item.TagsText())
+    tags.SetIconName("tasks-tag-symbolic")
+    tags.Entry.SetPlaceholderText(tasks.Tr("Separate tags with commas"))
+    tags.OnChanged(fn() void capture(window, tags, key) {
+        const typed = tags.Text()
+        editTask(key, fn(&changed tasks.Todo) void capture(typed) { changed.SetTagsFromText(typed) })
+        window.TaskEdited(key, false)
+    })
+    group.AddRow(tags.Row)
+    if item.ParentUid == "" && listCount() > 1 && !item.Trashed() && !locked { group.AddRow(listRow(window, item).Row) }
+    match home {
+        Some(list): {
+            if list.Online() {
+                const synced = if locked { tasks.Tr("Read only") } else { tasks.Tr("Synced with this account") }
+                const state = if list.Status != "" { text.Copy(list.Status) } else { synced }
+                group.AddRow(iconRow(list.AccountName, state, list.IconName).Row)
+            }
+        }
+        None: {}
+    }
+    priority.Row.SetSensitive(!locked)
+    tags.Row.SetSensitive(!locked)
+    root.Append(group.Root)
+}
+
+fn appendFocus(root sit.Box, window TasksWindow, item tasks.Todo) void {
+    if item.Trashed() return
+    const key = item.Key
+    const group = sinty.NewPreferencesGroup("")
+    const running = text.Equal(focusTaskUid(), item.Uid)
+    const spent = if item.FocusSeconds > 0 {
+        i18n.Fill1(tasks.Tr("Focused for %s"), tasks.FocusSpent(item.FocusSeconds))
+    } else { tasks.Tr("No focus sessions yet") }
+    const row = iconRow(tasks.Tr("Focus Timer"), spent, "alarm-symbolic")
+    const button = sit.NewButtonWithLabel(if running { tasks.Tr("Stop") } else { tasks.Tr("Start") })
+    button.AddCssClass("pill")
+    if !running { button.AddCssClass("suggested-action") }
+    button.SetValign(.Center)
+    button.SetTooltipText(
+        if running { tasks.Tr("Stop Focus Timer (Ctrl+Shift+T)") } else { tasks.Tr("Start Focus Timer (Ctrl+T)") }
+    )
+    discard button.OnClicked(fn() void capture(window, key) {
+        const current = taskAt(key) else { return }
+        if text.Equal(focusTaskUid(), current.Uid) {
+            window.StopFocus()
+            return
+        }
+        window.FocusOn(key)
+    })
+    row.AddSuffix(button)
+    group.AddRow(row.Row)
+    root.Append(group.Root)
+}
+
+fn subtaskRow(window TasksWindow, item tasks.Todo, locked bool, now tasks.Moment) sinty.ActionRow {
+    const key = item.Key
+    const due = if item.Due.IsSome() { tasks.FormatDue(item, now) } else { "" }
+    const row = sinty.NewActionRow(shownTitle(item, tasks.Tr("Untitled Task")), due)
+    const check = sit.NewCheckButton()
+    check.SetActive(item.Completed)
+    check.SetSensitive(!locked)
+    check.SetValign(.Center)
+    check.SetMarginEnd(10)
+    check.AddCssClass("tasks-check")
+    discard check.OnToggled(fn() void capture(window, check, key) {
+        const current = taskAt(key) else { return }
+        if check.GetActive() != current.Completed { window.SetDone(key, check.GetActive()) }
+    })
+    row.AddPrefix(check)
+    row.AddSuffix(sit.NewImageFromIconName("go-next-symbolic"))
+    row.OnActivated(fn() void capture(window, key) { window.ShowTask(key) })
+    row
+}
+
+fn appendSubtasks(root sit.Box, window TasksWindow, item tasks.Todo, locked bool, now tasks.Moment) void {
+    const key = item.Key
+    const group = sinty.NewPreferencesGroup(tasks.Tr("Subtasks"))
+    const steps = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(item) {
+        store.Children(item.ListId, item.Uid, false)
+    })
+    steps.Each(fn(index i32, step tasks.Todo) void capture(group, window, locked, now) {
+        discard index
+        group.AddRow(subtaskRow(window, step, locked, now).Row)
+    })
+    if !item.Trashed() && !locked {
+        const added = sinty.NewEntryRow(tasks.Tr("Add a Subtask"), "")
+        added.SetIconName("list-add-symbolic")
+        added.OnEntryActivated(fn() void capture(window, added, key) {
+            const typed = texts.Trim(added.Text())
+            if typed != "" { window.AddSubtask(key, typed) }
+        })
+        group.AddRow(added.Row)
+    }
+    root.Append(group.Root)
+}
+
+fn appendFoot(root sit.Box, window TasksWindow, item tasks.Todo, home Option<tasks.TaskList>, locked bool, now tasks.Moment) void {
+    const key = item.Key
+    const foot = sit.NewBox(.Horizontal, 8)
+    const created = sit.NewLabel(i18n.Fill1(tasks.Tr("Created %s"), tasks.FormatMoment(.Some(item.Created), now)))
+    created.AddCssClass("dim-label")
+    created.AddCssClass("caption")
+    created.SetHexpand(true)
+    created.SetXalign(0.0)
+    foot.Append(created)
+    root.Append(foot)
+    if item.Trashed() {
+        const restore = sit.NewButtonWithLabel(tasks.Tr("Restore"))
+        restore.AddCssClass("pill")
+        discard restore.OnClicked(fn() void capture(window, key) { window.RestoreTask(key) })
+        foot.Append(restore)
+        return
+    }
+    if locked return
+    const online = match home {
+        Some(list): list.Online()
+        None: false
+    }
+    const trash = sit.NewButtonFromIconName("user-trash-symbolic")
+    trash.AddCssClass("flat")
+    trash.AddCssClass("destructive-action")
+    trash.SetTooltipText(if online { tasks.Tr("Delete…") } else { tasks.Tr("Move to Trash") })
+    discard trash.OnClicked(fn() void capture(window, key) { window.TrashTask(key) })
+    foot.Append(trash)
+}
+
+fn readOnlyList(home Option<tasks.TaskList>) bool {
+    match home {
+        Some(list): list.ReadOnly
+        None: false
+    }
+}
+
+/// Builds the panel of a task.
+fn NewTaskDetail(window TasksWindow, item tasks.Todo) TaskDetail {
+    const root = sit.NewBox(.Vertical, 16)
+    root.AddCssClass("tasks-panel")
+    const now = tasks.NowLocal()
+    const home = listAt(item.ListId)
+    const locked = readOnlyList(home)
+    const detail = appendTop(root, window, item, locked)
+    appendParent(root, window, item)
+    appendNotes(root, window, item, locked)
+    appendWhen(root, window, item, locked, now)
+    appendDetails(root, window, item, home, locked)
+    appendFocus(root, window, item)
+    appendSubtasks(root, window, item, locked, now)
+    appendFoot(root, window, item, home, locked, now)
+    detail
+}

@@ -1,0 +1,131 @@
+package taskswidget
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import std.text
+import tasks
+
+struct mirrorState {
+    connection i32
+    account i32
+    attention i32
+    queued u32
+}
+
+@threadlocal
+var mirrors col.Map<mirrorState> = col.NewMap<mirrorState>()
+
+/// The task lists of the online accounts, as they are kept on this computer.
+struct OnlineMirror {
+    key String
+
+    /// Stops following the accounts.
+    fn Stop(self) void {
+        const taken = mirrors.Edit(fn(&all col.Map<mirrorState>) Option<mirrorState> capture(self) { all.Remove(self.key) })
+        const state = taken else { return }
+        services.DisconnectCollections("tasks", state.connection)
+        const manager = sinty.AccountsManagerDefault()
+        manager.DisconnectAccountChanged(state.account)
+        manager.DisconnectNeedsAttention(state.attention)
+        if state.queued != 0 { discard sit.RemoveSource(state.queued) }
+    }
+
+    /// Adds the online lists and their tasks to a store.
+    fn Fill(self, &store tasks.TaskStore) void {
+        discard self
+        if !services.AccountCollectionsReady("tasks") return
+        var metadata = tasks.NewTransferMetadata()
+        const problem = metadata.Load()
+        if problem != "" { sit.Warning("", "tasks: " + problem) }
+        const manager = sinty.AccountsManagerDefault()
+        const accounts = services.CollectionAccounts("tasks")
+        var index = 0
+        while index < accounts.Len() {
+            const id = accounts.At(index)
+            index += 1
+            const account = manager.GetAccount(id) else { continue }
+            services.AccountCollections(id, "tasks").Each(fn(at i32, remote services.CalendarRemote) void capture(&store, account, metadata) {
+                discard at
+                fillList(&store, account, remote, metadata)
+            })
+        }
+    }
+}
+
+fn fillList(&store tasks.TaskStore, account sinty.Account, remote services.CalendarRemote, metadata tasks.TransferMetadata) void {
+    const id = remote.ProviderId()
+    if store.ListIndex(id) >= 0 return
+    var list = tasks.NewTaskList(id, if remote.Name != "" { text.Copy(remote.Name) } else { tasks.Tr("Tasks") })
+    list.AccountId = account.Id()
+    list.AccountName = account.DisplayName()
+    list.IconName = account.SymbolicIconName()
+    list.ReadOnly = remote.ReadOnly
+    store.Lists.Push(list.Clone())
+    services.AccountCalendarItems(remote).Each(fn(index i32, item services.CalendarItem) void capture(&store, id, metadata) {
+        discard index
+        if item.State == "deleted" return
+        const parsed = tasks.ParseICal(item.Data)
+        if parsed.Items.Len() == 0 return
+        var found = col.At(parsed.Items, 0).Task.Clone()
+        found.Uid = text.Copy(item.Uid)
+        found.ListId = text.Copy(id)
+        discard metadata.Restore(&found)
+        store.Tasks.Push($found)
+    })
+}
+
+fn queueMirror(key String, changed sinty.Callback<bool>) void {
+    const waiting = mirrors.With(fn(all col.Map<mirrorState>) bool capture(key) {
+        var busy = true
+        discard all.Visit(key, fn(state mirrorState) void capture(&busy) { busy = state.queued != 0 })
+        busy
+    })
+    if waiting return
+    const mine = text.Copy(key)
+    const told = changed.Clone()
+    const id = sit.AddTimeout(sit.PriorityDefault(), 300, fn() bool capture($mine, $told) {
+        setQueued(mine, 0)
+        told.Call(true)
+        false
+    })
+    setQueued(key, id)
+}
+
+fn setQueued(key String, id u32) void {
+    mirrors.Edit(fn(&all col.Map<mirrorState>) void capture(key, id) {
+        discard all.Edit(key, fn(&state mirrorState) void capture(id) { state.queued = id })
+    })
+}
+
+/// Follows the online lists for a widget; changed runs a little after something changed, and once at the start.
+fn NewOnlineMirror(key String, $changed fn() void) OnlineMirror {
+    services.StartAccountCollections("tasks")
+    const notice = sinty.NewCallback<bool>(fn(now bool) void capture($changed) {
+        discard now
+        changed()
+    })
+    const collections = notice.Clone()
+    const accounts = notice.Clone()
+    const problems = notice.Clone()
+    const first = text.Copy(key)
+    const second = text.Copy(key)
+    const third = text.Copy(key)
+    const manager = sinty.AccountsManagerDefault()
+    const connection = services.ConnectCollections("tasks", fn() void capture($first, $collections) { queueMirror(first, collections) })
+    const account = manager.OnAccountChanged(fn(account sinty.Account) void capture($second, $accounts) {
+        discard account
+        queueMirror(second, accounts)
+    })
+    const attention = manager.OnNeedsAttention(fn(account sinty.Account, reason String) void capture($third, $problems) {
+        discard account
+        discard reason
+        queueMirror(third, problems)
+    })
+    mirrors.Edit(fn(&all col.Map<mirrorState>) void capture(key, connection, account, attention) {
+        all.Set(key, mirrorState { connection = connection account = account attention = attention queued = 0 })
+    })
+    queueMirror(key, notice)
+    OnlineMirror { key = text.Copy(key) }
+}

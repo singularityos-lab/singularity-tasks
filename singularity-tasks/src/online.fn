@@ -1,0 +1,519 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.text
+import tasks
+
+/// An account that can take a new list.
+struct OnlineAccount implements col.Cloner<OnlineAccount> {
+    Id String
+    Name String
+
+    fn Clone(self) OnlineAccount { OnlineAccount { Id = text.Copy(self.Id) Name = text.Copy(self.Name) } }
+}
+
+struct onlineList {
+    remote services.CalendarRemote
+    synced col.Map<tasks.Todo>
+    data col.Map<String>
+}
+
+struct onlineState {
+    lists col.Map<onlineList>
+    metadata tasks.TransferMetadata
+    rebuildSource u32
+    started bool
+    transferring bool
+}
+
+@threadlocal
+var online onlineState = onlineState {
+    lists = col.NewMap<onlineList>()
+    metadata = tasks.NewTransferMetadata()
+    rebuildSource = 0
+    started = false
+    transferring = false
+}
+
+fn isTransferring() bool { online.With(fn(state onlineState) bool { state.transferring }) }
+
+fn setTransferring(busy bool) void { online.Edit(fn(&state onlineState) void capture(busy) { state.transferring = busy }) }
+
+fn loadOnlineMetadata() String { online.Edit(fn(&state onlineState) String { state.metadata.Load() }) }
+
+/// Writes what the accounts cannot keep about the tasks moved to them.
+fn saveOnlineMetadata() String {
+    if isTransferring() return ""
+    readStore<String>(fn(store tasks.TaskStore) String {
+        online.Edit(fn(&state onlineState) String capture(store) { state.metadata.Update(store) })
+    })
+}
+
+/// Returns the accounts that can take a new list, or a list moved from this computer.
+fn writableAccounts(transfer bool) col.Vec<OnlineAccount> {
+    var result = col.NewVec<OnlineAccount>()
+    const manager = sinty.AccountsManagerDefault()
+    const ids = services.CollectionAccounts("tasks")
+    var index = 0
+    while index < ids.Len() {
+        const account = manager.GetAccount(ids.At(index)) else {
+            index += 1
+            continue
+        }
+        index += 1
+        const api = match account.GetEndpoint("tasks-api") {
+            Some(name): name
+            None: ""
+        }
+        if !account.Healthy() || !account.HasCapability(.Tasks) continue
+        if api == "google" || (!transfer && api == "graph") {
+            result.Push(OnlineAccount { Id = account.Id() Name = account.DisplayName() })
+        }
+    }
+    result.Sort(fn(left OnlineAccount, right OnlineAccount) i32 { text.Compare(left.Name, right.Name) })
+    result
+}
+
+/// Creates a list in an account; done gets its id, or what went wrong.
+fn createOnlineList(account String, name String, $done fn(String, String) void) concurrent.CancellationSource {
+    const source = concurrent.NewCancellationSource()
+    const owner = text.Copy(account)
+    const title = text.Copy(name)
+    const stop = source.Token()
+    const watched = source.Token()
+    const queued = sinty.RunCancellable<Result<services.CalendarRemote, String>>(
+        stop,
+        fn(token concurrent.Cancellation) Result<services.CalendarRemote, String> capture($owner, $title) {
+            discard token
+            const profile = services.AccountProfile(owner, "tasks") else {
+                return .Err(tasks.Tr("The account is not available"))
+            }
+            match services.CreateAccountTaskList(profile, title) {
+                Ok(remote): .Ok(remote)
+                Err(problem): .Err(text.Copy(problem.Message))
+            }
+        },
+        fn(result Result<services.CalendarRemote, String>) void capture($done, $watched) {
+            match result {
+                Ok(remote): {
+                    discard services.AddAccountCollection(remote)
+                    rebuildOnline()
+                    if watched.IsRequested() return
+                    done(remote.ProviderId(), "")
+                }
+                Err(problem): { if !watched.IsRequested() { done("", problem) } }
+            }
+        }
+    )
+    if !queued { warnTasks("the list could not be created") }
+    source
+}
+
+/// Stops creating or moving a list.
+fn stopOnlineRun(run concurrent.CancellationSource) void { run.Cancel() }
+
+/// Follows the task lists of the online accounts; returns what went wrong reading the local notes about them.
+fn startOnline() String {
+    const problem = loadOnlineMetadata()
+    const begun = online.Edit(fn(&state onlineState) bool { replace state.started with true })
+    if begun return problem
+    discard services.ConnectCollections("tasks", fn() void { queueOnlineRebuild() })
+    const manager = sinty.AccountsManagerDefault()
+    discard manager.OnAccountChanged(fn(account sinty.Account) void {
+        discard account
+        queueOnlineRebuild()
+    })
+    discard manager.OnNeedsAttention(fn(account sinty.Account, reason String) void {
+        discard account
+        discard reason
+        queueOnlineRebuild()
+    })
+    services.StartAccountCollections("tasks")
+    problem
+}
+
+fn remoteOf(listId String) Option<services.CalendarRemote> {
+    online.With(fn(state onlineState) Option<services.CalendarRemote> capture(listId) {
+        var found Option<services.CalendarRemote> = .None
+        discard state.lists.Visit(listId, fn(held onlineList) void capture(&found) { found = .Some(held.remote.Clone()) })
+        found
+    })
+}
+
+/// Tells whether a list is being synced now.
+fn isSyncing(listId String) bool {
+    const remote = remoteOf(listId) else { return false }
+    services.CalendarStatus(remote).Syncing
+}
+
+/// Syncs one list, or every account.
+fn syncOnline(listId String) void {
+    pushOnline()
+    match remoteOf(listId) {
+        Some(remote): services.SyncCollection(remote)
+        None: services.RefreshAccountCollections("tasks")
+    }
+}
+
+fn queueOnlineRebuild() void {
+    const waiting = online.With(fn(state onlineState) bool { state.rebuildSource != 0 })
+    if waiting return
+    const id = sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        online.Edit(fn(&state onlineState) void { state.rebuildSource = 0 })
+        rebuildOnline()
+        false
+    })
+    online.Edit(fn(&state onlineState) void capture(id) { state.rebuildSource = id })
+}
+
+fn onlineIds() col.Vec<String> {
+    online.With(fn(state onlineState) col.Vec<String> {
+        var ids = col.NewVec<String>()
+        state.lists.Each(fn(id String, held onlineList) void capture(&ids) {
+            discard held
+            ids.Push(text.Copy(id))
+        })
+        ids
+    })
+}
+
+fn takeOnline(id String) Option<onlineList> {
+    online.Edit(fn(&state onlineState) Option<onlineList> capture(id) { state.lists.Remove(id) })
+}
+
+fn keepOnline(id String, $held onlineList) void {
+    var pending Option<onlineList> = .Some($held)
+    online.Edit(fn(&state onlineState) void capture(id, &pending) {
+        match replace pending with .None {
+            Some(kept): state.lists.Set(id, $kept)
+            None: {}
+        }
+    })
+}
+
+/// Lists what the accounts hold now.
+fn rebuildOnline() void {
+    pushOnline()
+    var wanted = col.NewMap<bool>()
+    const accounts = services.CollectionAccounts("tasks")
+    var index = 0
+    while index < accounts.Len() {
+        const remotes = services.AccountCollections(accounts.At(index), "tasks")
+        index += 1
+        var at = 0
+        while at < remotes.Len() {
+            const remote = col.At(remotes, at)
+            at += 1
+            const id = remote.ProviderId()
+            wanted.Set(id, true)
+            refreshOnlineList(id, remote)
+        }
+    }
+    onlineIds().Each(fn(place i32, id String) void capture(wanted) {
+        discard place
+        if wanted.Has(id) return
+        discard takeOnline(id)
+        editStore<void>(fn(&store tasks.TaskStore) void capture(id) { forgetList(&store, id) })
+    })
+    editStore<void>(fn(&store tasks.TaskStore) void { sortOnlineLists(&store) })
+    exportCalendar()
+    NotifyStore()
+}
+
+fn forgetList(&store tasks.TaskStore, id String) void {
+    var at = store.Tasks.Len()
+    while at > 0 {
+        at -= 1
+        if col.At(store.Tasks, at).ListId == id { discard store.Tasks.RemoveAt(at) }
+    }
+    const place = store.ListIndex(id)
+    if place >= 0 { discard store.Lists.RemoveAt(place) }
+}
+
+fn refreshOnlineList(id String, remote services.CalendarRemote) void {
+    var held = match takeOnline(id) {
+        Some(found): found
+        None: onlineList { remote = remote.Clone() synced = col.NewMap<tasks.Todo>() data = col.NewMap<String>() }
+    }
+    held.remote = remote.Clone()
+    const described = describeOnline(id, remote)
+    editStore<void>(fn(&store tasks.TaskStore) void capture(id, described) {
+        const place = store.ListIndex(id)
+        if place < 0 {
+            store.Lists.Push(described.Clone())
+            return
+        }
+        store.Lists.Put(place, described.Clone())
+    })
+    importOnline(id, &held)
+    keepOnline(id, $held)
+}
+
+fn describeOnline(id String, remote services.CalendarRemote) tasks.TaskList {
+    var list = tasks.NewTaskList(id, if remote.Name != "" { text.Copy(remote.Name) } else { tasks.Tr("Tasks") })
+    const status = services.CalendarStatus(remote)
+    list.AccountId = text.Copy(remote.AccountId)
+    list.ReadOnly = remote.ReadOnly
+    var healthy = true
+    match sinty.AccountsManagerDefault().GetAccount(remote.AccountId) {
+        Some(account): {
+            healthy = account.Healthy()
+            list.AccountName = account.DisplayName()
+            list.IconName = account.SymbolicIconName()
+        }
+        None: {}
+    }
+    list.Attention = !healthy
+    list.Offline = healthy && status.Offline
+    list.Status = onlineStatus(remote, status, healthy)
+    list
+}
+
+fn onlineStatus(remote services.CalendarRemote, status services.CalendarSyncStatus, healthy bool) String {
+    if !healthy return tasks.Tr("Sign in again in Settings")
+    if status.Offline return tasks.Tr("Offline, changes will sync later")
+    if status.LastError != "" return i18n.Fill1(tasks.Tr("Could not sync: %s"), status.LastError)
+    const discovery = services.CollectionsDiscoveryError("tasks", remote.AccountId)
+    if discovery == "" || services.CollectionLastSync(remote) != 0 return ""
+    i18n.Fill1(tasks.Tr("Could not sync: %s"), discovery)
+}
+
+fn compareFolded(left String, right String) i32 { text.Compare(gio.Utf8Casefold(left), gio.Utf8Casefold(right)) }
+
+fn sortOnlineLists(&store tasks.TaskStore) void {
+    var local = col.NewVec<tasks.TaskList>()
+    var remote = col.NewVec<tasks.TaskList>()
+    store.Lists.Each(fn(index i32, list tasks.TaskList) void capture(&local, &remote) {
+        discard index
+        if list.Online() { remote.Push(list.Clone()) } else { local.Push(list.Clone()) }
+    })
+    remote.Sort(fn(left tasks.TaskList, right tasks.TaskList) i32 {
+        const account = compareFolded(left.AccountName, right.AccountName)
+        if account != 0 return account
+        const id = text.Compare(left.AccountId, right.AccountId)
+        if id != 0 return id
+        compareFolded(left.Name, right.Name)
+    })
+    remote.Each(fn(index i32, list tasks.TaskList) void capture(&local) {
+        discard index
+        local.Push(list.Clone())
+    })
+    store.Lists = local
+}
+
+fn isPending(held onlineList, item tasks.Todo) bool {
+    if held.remote.ReadOnly return false
+    if item.Trashed() return true
+    var same = false
+    discard held.synced.Visit(item.Uid, fn(known tasks.Todo) void capture(&same, item) { same = tasks.SameTask(known, item) })
+    !same
+}
+
+fn tasksOf(listId String) col.Vec<tasks.Todo> {
+    readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(listId) {
+        var mine = col.NewVec<tasks.Todo>()
+        store.Tasks.Each(fn(index i32, item tasks.Todo) void capture(&mine, listId) {
+            discard index
+            if text.Equal(item.ListId, listId) { mine.Push(item.Clone()) }
+        })
+        mine
+    })
+}
+
+fn renameOnline(&held onlineList, key u64, before String, after String) void {
+    editStore<void>(fn(&store tasks.TaskStore) void capture(key, before, after) {
+        var index = 0
+        while index < store.Tasks.Len() {
+            store.Tasks.Edit(index, fn(&item tasks.Todo) void capture(key, before, after) {
+                if text.Equal(item.ParentUid, before) { item.ParentUid = text.Copy(after) }
+                if item.Key == key { item.Uid = text.Copy(after) }
+            })
+            index += 1
+        }
+    })
+    match held.synced.Remove(before) {
+        Some(found): {
+            var known = found
+            known.Uid = text.Copy(after)
+            held.synced.Set(after, $known)
+        }
+        None: {}
+    }
+    match held.data.Remove(before) {
+        Some(data): held.data.Set(after, $data)
+        None: {}
+    }
+    editTimer(fn(&timer tasks.FocusTimer) void capture(before, after) { timer.Retarget(before, after) })
+    withdraw("task-" + before)
+}
+
+fn renameMoved(id String, &held onlineList, uids col.Map<bool>) void {
+    const mine = tasksOf(id)
+    var index = 0
+    while index < mine.Len() {
+        const item = col.At(mine, index)
+        index += 1
+        if uids.Has(item.Uid) continue
+        const after = services.CollectionRenamed(held.remote, item.Uid)
+        if after != "" && uids.Has(after) { renameOnline(&held, item.Key, item.Uid, after) }
+    }
+}
+
+fn freshOnline(id String, item services.CalendarItem) Option<tasks.Todo> {
+    const parsed = tasks.ParseICal(item.Data)
+    if parsed.Items.Len() == 0 return .None
+    var fresh = col.At(parsed.Items, 0).Task.Clone()
+    fresh.Uid = text.Copy(item.Uid)
+    fresh.ListId = text.Copy(id)
+    .Some(fresh)
+}
+
+fn restoreOnline(&item tasks.Todo) bool {
+    online.With(fn(state onlineState) bool capture(&item) { state.metadata.Restore(&item) })
+}
+
+fn importOnline(id String, &held onlineList) void {
+    const items = services.AccountCalendarItems(held.remote)
+    var uids = col.NewMap<bool>()
+    items.Each(fn(index i32, item services.CalendarItem) void capture(&uids) {
+        discard index
+        uids.Set(item.Uid, true)
+    })
+    renameMoved(id, &held, uids)
+    const mine = tasksOf(id)
+    var places = col.NewMap<i32>()
+    mine.Each(fn(index i32, item tasks.Todo) void capture(&places) { places.Set(item.Uid, index) })
+    var kept = col.NewMap<bool>()
+    var added = col.NewVec<tasks.Todo>()
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        const freshFound = freshOnline(id, item) else { continue }
+        var fresh = $freshFound
+        const restored = restoreOnline(&fresh)
+        if fresh.ParentUid == fresh.Uid || !uids.Has(fresh.ParentUid) { fresh.ParentUid = "" }
+        const place = mapNumber(places, item.Uid, -1)
+        kept.Set(item.Uid, true)
+        held.data.Set(item.Uid, text.Copy(item.Data))
+        if place < 0 {
+            held.synced.Set(item.Uid, tasks.SnapshotTask(fresh))
+            added.Push(fresh.Clone())
+            continue
+        }
+        takeOnlineChange(&held, col.At(mine, place), fresh, restored)
+    }
+    dropGone(&held, mine, kept)
+    placeAdded(id, &added)
+}
+
+fn takeOnlineChange(&held onlineList, current tasks.Todo, fresh tasks.Todo, restored bool) void {
+    if isPending(held, current) return
+    editTask(current.Key, fn(&item tasks.Todo) void capture(fresh, restored) {
+        if restored { item.Position = fresh.Position }
+        if !tasks.SameTask(item, fresh) { tasks.ApplyTask(fresh, &item) }
+    })
+    held.synced.Set(current.Uid, tasks.SnapshotTask(fresh))
+}
+
+fn dropGone(&held onlineList, mine col.Vec<tasks.Todo>, kept col.Map<bool>) void {
+    var index = 0
+    while index < mine.Len() {
+        const item = col.At(mine, index)
+        index += 1
+        if kept.Has(item.Uid) || isPending(held, item) continue
+        const key = item.Key
+        editStore<void>(fn(&store tasks.TaskStore) void capture(key) { store.Remove(key) })
+        discard held.synced.Remove(item.Uid)
+        discard held.data.Remove(item.Uid)
+    }
+}
+
+fn placeAdded(id String, &added col.Vec<tasks.Todo>) void {
+    if added.Len() == 0 return
+    added.Sort(fn(left tasks.Todo, right tasks.Todo) i32 {
+        if left.Completed != right.Completed return if left.Completed { 1 } else { -1 }
+        const created = left.Created.Compare(right.Created)
+        if created != 0 return created
+        compareFolded(left.Title, right.Title)
+    })
+    var next = 0
+    tasksOf(id).Each(fn(index i32, item tasks.Todo) void capture(&next) {
+        discard index
+        if item.Position >= next { next = item.Position + 1 }
+    })
+    var index = 0
+    while index < added.Len() {
+        var item = col.At(added, index)
+        index += 1
+        if !restoreOnline(&item) {
+            item.Position = next
+            next += 1
+        }
+        editStore<void>(fn(&store tasks.TaskStore) void capture(item) { store.Tasks.Push(item.Clone()) })
+    }
+}
+
+/// Sends the edits made here to the accounts.
+fn pushOnline() void {
+    onlineIds().Each(fn(index i32, id String) void {
+        discard index
+        pushOnlineList(id)
+    })
+}
+
+fn pushOnlineList(id String) void {
+    const remote = remoteOf(id) else { return }
+    if remote.ReadOnly || services.CalendarStatus(remote).Syncing return
+    const heldFound = takeOnline(id) else { return }
+    var held = $heldFound
+    var present = col.NewMap<bool>()
+    var gone = col.NewVec<u64>()
+    const mine = tasksOf(id)
+    var index = 0
+    while index < mine.Len() {
+        const item = col.At(mine, index)
+        index += 1
+        if item.Trashed() {
+            gone.Push(item.Key)
+            continue
+        }
+        present.Set(item.Uid, true)
+        const known = col.Get(held.synced, item.Uid)
+        if knownSame(known, item) continue
+        const original = mapText(held.data, item.Uid, "")
+        const written = readStore<String>(fn(store tasks.TaskStore) String capture(original, known, item) {
+            mergeOnlineTask(original, known, item, store)
+        })
+        held.synced.Set(item.Uid, tasks.SnapshotTask(item))
+        held.data.Set(item.Uid, text.Copy(written))
+        discard services.PutCollectionItem(remote, item.Uid, written)
+    }
+    gone.Each(fn(place i32, key u64) void {
+        discard place
+        editStore<void>(fn(&store tasks.TaskStore) void capture(key) { store.Remove(key) })
+    })
+    var at = held.synced.Len()
+    while at > 0 {
+        at -= 1
+        const uid = held.synced.KeyAt(at)
+        if present.Has(uid) continue
+        discard held.synced.Remove(uid)
+        discard held.data.Remove(uid)
+        discard services.RemoveCollectionItem(remote, uid)
+    }
+    keepOnline(id, $held)
+}
+
+fn knownSame(known Option<tasks.Todo>, item tasks.Todo) bool {
+    match known {
+        Some(before): tasks.SameTask(before, item)
+        None: false
+    }
+}

@@ -1,0 +1,163 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.env
+import std.text
+import tasks
+
+struct transferCase {
+    name String
+    expected String
+}
+
+struct transferWatch {
+    loaded bool
+    answered bool
+    list String
+    failure String
+}
+
+@threadlocal
+var watch transferWatch = transferWatch { loaded = false answered = false list = "" failure = "" }
+
+fn setting(name String) String {
+    match env.Get(name) {
+        Ok(value): value
+        Err(problem): {
+            discard problem
+            ""
+        }
+    }
+}
+
+/// Reads the case to run against a server of made up accounts, or gives nothing when there is no such server.
+fn wantedCase() Option<transferCase> {
+    const name = setting("TASKS_TRANSFER_CASE")
+    if name == "" return .None
+    .Some(transferCase { name = name expected = setting("TASKS_TRANSFER_RESULT") })
+}
+
+fn loadAccounts() void {
+    sinty.AccountsManagerDefault().Load(fn() void { watch.Edit(fn(&state transferWatch) void { state.loaded = true }) })
+    while !watch.With(fn(state transferWatch) bool { state.loaded }) { discard sit.Iterate(true) }
+}
+
+fn openStore(name String) String {
+    const chosen = setting("TASKS_STORAGE_PATH")
+    if chosen != "" { app.Edit(fn(&state appState) void capture(chosen) { state.path = text.Copy(chosen) }) }
+    const opened = tasks.LoadStore(storagePath()) else problem { return problem }
+    const found = opened else { return "there are no tasks" }
+    editStore<void>(fn(&store tasks.TaskStore) void capture(found) { store = found.Clone() })
+    if listAt("local-list").IsNone() && name == "retired" {
+        editStore<void>(fn(&store tasks.TaskStore) void { store.Lists.Push(tasks.NewTaskList("local-list", "Local Research")) })
+    }
+    if listAt("local-list").IsNone() return "the local list is missing"
+    ""
+}
+
+fn storeText() String { readStore<String>(fn(store tasks.TaskStore) String { tasks.SerializeStore(store) }) }
+
+fn storedText() String {
+    const opened = tasks.LoadStore(storagePath()) else problem { return problem }
+    const found = opened else { return "" }
+    tasks.SerializeStore(found)
+}
+
+/// Checks that the list is gone here and that nothing of its tasks was lost in the account.
+fn checkMoved(list String) void {
+    expect(listAt("local-list").IsNone())
+    expect(readStore<i32>(fn(store tasks.TaskStore) i32 { store.Tasks.Len() }) == 0)
+    const opened = tasks.LoadStore(storagePath()) else problem {
+        fail(problem)
+        return
+    }
+    const reopened = opened else {
+        fail("the store was not kept")
+        return
+    }
+    expect(reopened.ListIndex("local-list") < 0)
+    expect(reopened.Tasks.Len() == 0)
+    var metadata = tasks.NewTransferMetadata()
+    expect(metadata.Load() == "")
+    const remote = remoteOf(list) else {
+        fail("the new list is not known")
+        return
+    }
+    const items = services.AccountCalendarItems(remote)
+    expect(items.Len() == 4)
+    expect(services.CollectionPending(remote) == 0)
+    var root = false
+    var child = false
+    var completed = false
+    var index = 0
+    while index < items.Len() {
+        const item = col.At(items, index)
+        index += 1
+        expect(item.State == "clean")
+        expect(item.Href != "")
+        const read = tasks.ParseICal(item.Data)
+        var moved = col.At(read.Items, 0).Task.Clone()
+        moved.Uid = text.Copy(item.Uid)
+        moved.ListId = text.Copy(list)
+        expect(metadata.Restore(&moved))
+        if moved.Title == "Parent" {
+            root = true
+            expect(moved.Position == 2)
+            expect(moved.Rrule == "FREQ=WEEKLY;BYDAY=MO")
+            expect(moved.ReminderMinutes == 30)
+            expect(moved.Priority == .High)
+            expect(moved.TagsText() == "Work")
+            expect(moved.DueHasTime)
+        }
+        if moved.Title == "Child" {
+            child = true
+            expect(moved.ParentUid != "")
+            expect(moved.ParentUid != "local-parent")
+        }
+        if moved.Title == "Done" { completed = moved.Completed }
+    }
+    expect(root && child && completed)
+}
+
+test "a local list moves to an account" {
+    const wanted = wantedCase() else { return }
+    loadAccounts()
+    expect(sinty.AccountsManagerDefault().GetAccount("synthetic-google").IsSome())
+    const problem = openStore(wanted.name)
+    if problem != "" {
+        fail(problem)
+        return
+    }
+    const before = storeText()
+    const run = transferOnlineList("local-list", "synthetic-google", fn(moved String, message String) void {
+        watch.Edit(fn(&state transferWatch) void capture(moved, message) {
+            state.answered = true
+            state.list = text.Copy(moved)
+            state.failure = text.Copy(message)
+        })
+    })
+    const cancelled = wanted.name == "cancel"
+    const started = gio.GetMonotonicTime()
+    while !watch.With(fn(state transferWatch) bool { state.answered }) {
+        discard sit.Iterate(false)
+        gio.Usleep(1000)
+        if cancelled && gio.GetMonotonicTime() - started > 800000 {
+            run.Cancel()
+            if gio.GetMonotonicTime() - started > 5000000 break
+        }
+    }
+    const list = watch.With(fn(state transferWatch) String { text.Copy(state.list) })
+    const failure = watch.With(fn(state transferWatch) String { text.Copy(state.failure) })
+    if wanted.expected == "success" {
+        expect(failure == "")
+        checkMoved(list)
+        return
+    }
+    expect(list == "")
+    expect(before == storeText())
+    expect(before == storedText())
+}

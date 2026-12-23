@@ -1,0 +1,298 @@
+package tasks
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sit.gio
+import std.bytes
+import std.json as tree
+import std.text
+import texts
+import xdg
+
+fn storageVersion() i64 { 1 }
+
+/// A date read from the task file; WithTime tells whether it had an hour.
+struct StoredDate {
+    At Option<Moment>
+    WithTime bool
+}
+
+/// Returns where the tasks of this computer are kept.
+fn DefaultStoragePath() String { xdg.DataHome() + "/singularity/tasks/tasks.json" }
+
+/// Writes a date the way the task file keeps it.
+fn FormatStoredDate(date Moment, withTime bool) String {
+    if withTime return date.Iso()
+    date.Format("%Y-%m-%d")
+}
+
+fn allDigits(value String) bool {
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const code = texts.ByteAt(value, at)
+        if code < 48 || code > 57 return false
+        at += 1
+    }
+    value != ""
+}
+
+fn momentIn(time gio.DateTime, value String) Moment {
+    if text.EndsWith(value, "Z") return Moment { Usec = time.ToUnixUsec() Zone = .Utc Offset = 0 }
+    const size = text.ByteLen(value)
+    var at u64 = 10
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 43 || code == 45 {
+            const offset = i32.From(time.GetUtcOffset() / 1000000) else { 0 }
+            return Moment { Usec = time.ToUnixUsec() Zone = .Fixed Offset = offset }
+        }
+        at += 1
+    }
+    MomentOf(time)
+}
+
+/// Reads a date of the task file.
+fn ParseStoredDate(value String) StoredDate {
+    const none = StoredDate { At = .None WithTime = false }
+    if value == "" return none
+    if text.ByteLen(value) == 10 {
+        const parts = texts.Split(value, 45)
+        if parts.Len() != 3 || !allDigits(parts.At(0)) || !allDigits(parts.At(1)) || !allDigits(parts.At(2)) return none
+        const month = leadingInt(parts.At(1))
+        const day = leadingInt(parts.At(2))
+        if month < 1 || month > 12 || day < 1 || day > 31 return none
+        return StoredDate { At = CheckedMoment(leadingInt(parts.At(0)), month, day, 0, 0, 0) WithTime = false }
+    }
+    const time = gio.NewDateTimeFromIso8601(value, .Some(gio.NewTimeZoneLocal())) else { return none }
+    StoredDate { At = .Some(momentIn(time, value)) WithTime = true }
+}
+
+fn writeText(&writer sjson.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn writeMoment(&writer sjson.Writer, name String, moment Option<Moment>) void {
+    const at = moment else { return }
+    writeText(&writer, name, at.Iso())
+}
+
+fn writeTexts(&writer sjson.Writer, name String, values col.Vec<String>) void {
+    if values.Len() == 0 return
+    writer.SetMemberName(name)
+    writer.BeginArray()
+    values.Each(fn(index i32, value String) void capture(&writer) {
+        discard index
+        writer.AddStringValue(value)
+    })
+    writer.EndArray()
+}
+
+fn writeInt(&writer sjson.Writer, name String, value i64) void {
+    writer.SetMemberName(name)
+    writer.AddIntValue(value)
+}
+
+fn writeTask(&writer sjson.Writer, item Todo) void {
+    writer.BeginObject()
+    writeText(&writer, "uid", item.Uid)
+    writeText(&writer, "list", item.ListId)
+    if item.ParentUid != "" { writeText(&writer, "parent", item.ParentUid) }
+    writeText(&writer, "title", item.Title)
+    if item.Notes != "" { writeText(&writer, "notes", item.Notes) }
+    match item.Due {
+        Some(due): writeText(&writer, "due", FormatStoredDate(due, item.DueHasTime))
+        None: {}
+    }
+    if item.Priority != .None { writeInt(&writer, "priority", i64.From(PriorityValue(item.Priority))) }
+    writeTexts(&writer, "tags", item.Tags)
+    writer.SetMemberName("completed")
+    writer.AddBooleanValue(item.Completed)
+    writeMoment(&writer, "completed_at", item.CompletedAt)
+    writeText(&writer, "created", item.Created.Iso())
+    writeText(&writer, "modified", item.Modified.Iso())
+    writeInt(&writer, "position", i64.From(item.Position))
+    writeMoment(&writer, "trashed_at", item.TrashedAt)
+    if item.ReminderMinutes >= 0 { writeInt(&writer, "reminder_minutes", i64.From(item.ReminderMinutes)) }
+    writeMoment(&writer, "reminder_at", item.ReminderAt)
+    if item.Reminded > 0 { writeInt(&writer, "reminded", item.Reminded) }
+    if item.Rrule != "" { writeText(&writer, "rrule", item.Rrule) }
+    if item.FocusSeconds > 0 { writeInt(&writer, "focus_seconds", item.FocusSeconds) }
+    writeTexts(&writer, "ical_extra", item.Extra)
+    if !item.Expanded {
+        writer.SetMemberName("expanded")
+        writer.AddBooleanValue(false)
+    }
+    writer.EndObject()
+}
+
+/// Writes the lists and tasks kept on this computer.
+fn SerializeStore(store TaskStore) String {
+    var writer = sjson.NewIndentedWriter(true, 1)
+    var online = col.NewMap<bool>()
+    writer.BeginObject()
+    writeInt(&writer, "version", storageVersion())
+    writer.SetMemberName("lists")
+    writer.BeginArray()
+    store.Lists.Each(fn(index i32, list TaskList) void capture(&writer, &online) {
+        discard index
+        if list.Online() {
+            online.Set(list.Id, true)
+            return
+        }
+        writer.BeginObject()
+        writeText(&writer, "id", list.Id)
+        writeText(&writer, "name", list.Name)
+        writer.EndObject()
+    })
+    writer.EndArray()
+    writer.SetMemberName("tasks")
+    writer.BeginArray()
+    store.Tasks.Each(fn(index i32, item Todo) void capture(&writer, online) {
+        discard index
+        if !online.Has(item.ListId) { writeTask(&writer, item) }
+    })
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn takeTexts(&object tree.Object, name String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const found = sjson.TakeArray(&object, name) else { return result }
+    var values = $found
+    while values.Len() > 0 {
+        const value = values.PopFront() else { break }
+        const content = sjson.TextOf(value) else { "" }
+        result.Push($content)
+    }
+    result
+}
+
+fn smallInt(value i64) i32 {
+    const small = i32.From(value) else { return 0 }
+    small
+}
+
+fn readTask($object own tree.Object) Option<Todo> {
+    var fields = $object
+    const uid = fields.Take("uid") else { return .None }
+    const named = sjson.TextOf(uid) else { "" }
+    var item = NewTaskWith(named)
+    item.ListId = sjson.TakeText(&fields, "list", "")
+    item.ParentUid = sjson.TakeText(&fields, "parent", "")
+    item.Title = sjson.TakeText(&fields, "title", "")
+    item.Notes = sjson.TakeText(&fields, "notes", "")
+    const due = ParseStoredDate(sjson.TakeText(&fields, "due", ""))
+    item.Due = due.At
+    item.DueHasTime = due.WithTime
+    item.Priority = PriorityOf(sjson.TakeInt(&fields, "priority", 0))
+    item.Tags = takeTexts(&fields, "tags")
+    item.Completed = sjson.TakeBool(&fields, "completed", false)
+    item.CompletedAt = ParseStoredDate(sjson.TakeText(&fields, "completed_at", "")).At
+    const created = ParseStoredDate(sjson.TakeText(&fields, "created", "")).At else { NowUtc() }
+    item.Created = created
+    const modified = ParseStoredDate(sjson.TakeText(&fields, "modified", "")).At else { created }
+    item.Modified = modified
+    item.Position = smallInt(sjson.TakeInt(&fields, "position", 0))
+    item.TrashedAt = ParseStoredDate(sjson.TakeText(&fields, "trashed_at", "")).At
+    item.ReminderMinutes = smallInt(sjson.TakeInt(&fields, "reminder_minutes", -1))
+    item.ReminderAt = ParseStoredDate(sjson.TakeText(&fields, "reminder_at", "")).At
+    item.Reminded = sjson.TakeInt(&fields, "reminded", 0)
+    item.Rrule = sjson.TakeText(&fields, "rrule", "")
+    item.FocusSeconds = sjson.TakeInt(&fields, "focus_seconds", 0)
+    item.Extra = takeTexts(&fields, "ical_extra")
+    item.Expanded = sjson.TakeBool(&fields, "expanded", true)
+    .Some(item)
+}
+
+/// Reads the lists and tasks of a task file, or tells what is wrong with it.
+fn DeserializeStore(data String) Result<TaskStore, String> {
+    var store = NewTaskStore()
+    const parsed = tree.Parse(data) else problem { return .Err(sjson.ErrorText(data, problem)) }
+    var root = match parsed {
+        Object(found): $found
+        _: { return .Err(Tr("The task file is damaged.")) }
+    }
+    const lists = sjson.TakeArray(&root, "lists") else { tree.NewArray() }
+    var remaining = $lists
+    while remaining.Len() > 0 {
+        const value = remaining.PopFront() else { break }
+        match value {
+            Object(found): {
+                var fields = found
+                match fields.Take("id") {
+                    Some(id): {
+                        const name = sjson.TakeText(&fields, "name", Tr("Tasks"))
+                        const listId = sjson.TextOf(id) else { "" }
+                        store.Lists.Push(NewTaskList(listId, name))
+                    }
+                    None: {}
+                }
+            }
+            _: {}
+        }
+    }
+    const items = sjson.TakeArray(&root, "tasks") else { return .Ok(store) }
+    remaining = $items
+    while remaining.Len() > 0 {
+        const value = remaining.PopFront() else { break }
+        match value {
+            Object(found): {
+                match readTask($found) {
+                    Some(item): store.Tasks.Push($item)
+                    None: {}
+                }
+            }
+            _: {}
+        }
+    }
+    .Ok(store)
+}
+
+fn missingFile() i32 { 4 }
+
+fn baseName(path String) String {
+    const parts = texts.Split(path, 47)
+    parts.At(parts.Len() - 1)
+}
+
+fn parentFolder(path String) String {
+    const size = text.ByteLen(path) - text.ByteLen(baseName(path))
+    if size <= 1 return "/"
+    texts.Slice(path, 0, size - 1)
+}
+
+/// Reads a task file. The result is nothing when there is no file; an unreadable one is moved aside.
+fn LoadStore(path String) Result<Option<TaskStore>, String> {
+    const read = gio.FileGetContents(path) else problem {
+        if problem.Domain == .File && problem.Code == missingFile() return .Ok(.None)
+        return .Err(text.Copy(problem.Message))
+    }
+    const data = read.Text() else { return .Err(moveAside(path)) }
+    match DeserializeStore(data) {
+        Ok(store): .Ok(.Some(store))
+        Err(_): .Err(moveAside(path))
+    }
+}
+
+fn moveAside(path String) String {
+    const aside = path + ".broken-" + NowLocal().Format("%Y%m%d-%H%M%S")
+    discard gio.Rename(path, aside)
+    i18n.Fill1(Tr("Saved tasks were unreadable and moved to %s."), baseName(aside))
+}
+
+/// Writes a task file only this user can read, and returns what went wrong, or empty.
+fn SaveStore(path String, store TaskStore) String {
+    discard gio.MkdirWithParents(parentFolder(path), 448)
+    writeWhole(path, SerializeStore(store), gio.FileSetContentsFlagsConsistent() | gio.FileSetContentsFlagsDurable(), 384)
+}
+
+fn writeWhole(path String, content String, flags u32, mode i32) String {
+    const data = bytes.FromText(content)
+    match gio.FileSetContentsFull(path, data, flags, mode) {
+        Ok: ""
+        Err(problem): text.Copy(problem.Message)
+    }
+}

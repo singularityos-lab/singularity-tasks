@@ -1,0 +1,565 @@
+package tasks
+
+import sinty.collections as col
+import sit.gio
+import std.format
+import std.text
+import texts
+
+/// What a line typed in a hurry says about a task.
+struct QuickEntry {
+    Title String
+    Due Option<Moment>
+    DueHasTime bool
+    Rrule String
+    Priority Priority
+    Tags col.Vec<String>
+
+    /// Tells whether anything besides the title was understood.
+    fn Understood(self) bool {
+        self.Due.IsSome() || self.Rrule != "" || self.Priority != .None || self.Tags.Len() > 0
+    }
+}
+
+/// Which parts of a line to read.
+struct QuickOptions {
+    Dates bool
+    Repeats bool
+    Priorities bool
+    IgnoredTags col.Vec<String>
+}
+
+struct clockTime {
+    hour i32
+    minute i32
+}
+
+fn wordIndex(word String, words String) i32 {
+    if word == "" return -1
+    const list = texts.Split(words, 32)
+    var index = 0
+    while index < list.Len() {
+        if list.At(index) == word return index
+        index += 1
+    }
+    -1
+}
+
+fn isOneOf(word String, words String) bool { wordIndex(word, words) >= 0 }
+
+fn weekdayOf(word String, allowShort bool) i32 {
+    var index = wordIndex(word, "monday tuesday wednesday thursday friday saturday sunday")
+    if index < 0 { index = wordIndex(word, "lunedi martedi mercoledi giovedi venerdi sabato domenica") }
+    if index < 0 && allowShort { index = wordIndex(word, "mon tue wed thu fri sat sun") }
+    index + 1
+}
+
+fn monthOf(word String) i32 {
+    var index = wordIndex(word, "january february march april may june july august september october november december")
+    if index < 0 {
+        index = wordIndex(word, "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre")
+    }
+    if index < 0 { index = wordIndex(word, "jan feb mar apr may jun jul aug sep oct nov dec") }
+    if index < 0 { index = wordIndex(word, "gen feb mar apr mag giu lug ago set ott nov dic") }
+    if index < 0 && word == "sept" { index = 8 }
+    index + 1
+}
+
+fn withoutEnd(word String, count u64) String { texts.Slice(word, 0, text.ByteLen(word) - count) }
+
+fn numberOf(word String) i32 {
+    var digits = text.Copy(word)
+    if text.EndsWith(word, "st") || text.EndsWith(word, "nd") || text.EndsWith(word, "rd") || text.EndsWith(word, "th") {
+        digits = withoutEnd(word, 2)
+    }
+    if text.ByteLen(digits) > 4 || !allDigits(digits) return -1
+    leadingInt(digits)
+}
+
+fn countOf(word String) i32 {
+    if isOneOf(word, "a an one un una uno") return 1
+    if isOneOf(word, "two due") return 2
+    if isOneOf(word, "three tre") return 3
+    const number = numberOf(word)
+    if number > 0 && number < 1000 return number
+    -1
+}
+
+fn unitOf(word String) RepeatFrequency {
+    if isOneOf(word, "day days giorno giorni") return .Daily
+    if isOneOf(word, "week weeks settimana settimane") return .Weekly
+    if isOneOf(word, "month months mese mesi") return .Monthly
+    if isOneOf(word, "year years anno anni") return .Yearly
+    .None
+}
+
+fn normalizedWord(word String) String {
+    var plain = gio.Utf8Strdown(word)
+    while text.ByteLen(plain) > 1 &&
+        (text.EndsWith(plain, ",") || text.EndsWith(plain, ".") || text.EndsWith(plain, ";") || text.EndsWith(plain, "?")) {
+        plain = withoutEnd(plain, 1)
+    }
+    const accents = [["ì", "i"], ["è", "e"], ["é", "e"], ["à", "a"], ["ò", "o"], ["ù", "u"]]
+    for pair in accents { plain = texts.Replace(plain, pair[0], pair[1]) }
+    plain
+}
+
+fn cleanTag(word String) String {
+    var tag = texts.Slice(word, 1, text.ByteLen(word))
+    while text.EndsWith(tag, ",") || text.EndsWith(tag, ".") || text.EndsWith(tag, ";") { tag = withoutEnd(tag, 1) }
+    tag
+}
+
+fn parseClock(word String) Option<clockTime> {
+    var shift = -1
+    var digits = text.Copy(word)
+    if text.EndsWith(word, "am") { shift = 0 }
+    if text.EndsWith(word, "pm") { shift = 12 }
+    if shift >= 0 { digits = withoutEnd(word, 2) }
+    if digits == "" return .None
+    var separator u64 = 58
+    if !text.Contains(digits, ":") && shift >= 0 { separator = 46 }
+    const parts = texts.Split(digits, separator)
+    if parts.Len() > 2 return .None
+    var index = 0
+    while index < parts.Len() {
+        if text.ByteLen(parts.At(index)) > 2 || !allDigits(parts.At(index)) return .None
+        index += 1
+    }
+    var hour = leadingInt(parts.At(0))
+    var minute = 0
+    if parts.Len() == 2 {
+        if text.ByteLen(parts.At(1)) != 2 return .None
+        minute = leadingInt(parts.At(1))
+    }
+    if minute > 59 return .None
+    if shift < 0 {
+        if hour > 23 return .None
+        return .Some(clockTime { hour = hour minute = minute })
+    }
+    if hour < 1 || hour > 12 return .None
+    hour = hour % 12 + shift
+    .Some(clockTime { hour = hour minute = minute })
+}
+
+fn daysInMonth(year i32, month i32) i32 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) return 29
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 return 30
+    31
+}
+
+fn validDate(year i32, month i32, day i32) bool {
+    month >= 1 && month <= 12 && day >= 1 && year >= 1 && day <= daysInMonth(year, month)
+}
+
+struct quickParser {
+    typed col.Vec<String>
+    words col.Vec<String>
+    used col.Vec<bool>
+    now Moment
+    year i32
+    month i32
+    day i32
+    hour i32
+    minute i32
+    weekday i32
+    weekdayToday bool
+    rrule String
+    ruleWeekday i32
+    ruleWeekdays bool
+
+    fn isUsed(self, index i32) bool {
+        var used = false
+        self.used.Visit(index, fn(held bool) void capture(&used) { used = held })
+        used
+    }
+
+    fn at(self, index i32) String {
+        if index < 0 || index >= self.words.Len() || self.isUsed(index) return ""
+        col.TextAt(self.words, index)
+    }
+
+    fn take(&self, from i32, count i32) void {
+        var index = from
+        while index < from + count && index < self.used.Len() {
+            self.used.Put(index, true)
+            index += 1
+        }
+    }
+
+    fn today(self) Moment { self.now.DayStart() }
+
+    fn setDay(&self, date Moment) i32 {
+        const day = date.Local().GetYmd()
+        self.year = day.Year
+        self.month = day.Month
+        self.day = day.Day
+        self.weekday = 0
+        1
+    }
+
+    fn setTime(&self, time clockTime) void {
+        self.hour = time.hour
+        self.minute = time.minute
+    }
+
+    fn matchTime(&self, index i32) i32 {
+        const word = self.at(index)
+        if word == "" return 0
+        const next = self.at(index + 1)
+        if isOneOf(word, "at alle @ ore all'") return self.matchLedTime(index, next)
+        if isOneOf(word, "noon mezzogiorno") {
+            self.setTime(clockTime { hour = 12 minute = 0 })
+            return 1
+        }
+        if isOneOf(next, "am pm") && numberOf(word) >= 0 {
+            match parseClock(word + next) {
+                Some(time): {
+                    self.setTime(time)
+                    return 2
+                }
+                None: {}
+            }
+        }
+        if !text.Contains(word, ":") && !text.EndsWith(word, "am") && !text.EndsWith(word, "pm") return 0
+        const time = parseClock(word) else { return 0 }
+        self.setTime(time)
+        1
+    }
+
+    fn matchLedTime(&self, index i32, next String) i32 {
+        if isOneOf(next, "noon mezzogiorno") {
+            self.setTime(clockTime { hour = 12 minute = 0 })
+            return 2
+        }
+        if isOneOf(next, "midnight mezzanotte") {
+            self.setTime(clockTime { hour = 0 minute = 0 })
+            return 2
+        }
+        if next == "" return 0
+        const time = parseClock(next) else { return 0 }
+        const after = self.at(index + 2)
+        if isOneOf(after, "am pm") && !text.EndsWith(next, "am") && !text.EndsWith(next, "pm") {
+            match parseClock(next + after) {
+                Some(shifted): {
+                    self.setTime(shifted)
+                    return 3
+                }
+                None: {}
+            }
+        }
+        self.setTime(time)
+        2
+    }
+
+    fn shifted(self, unit RepeatFrequency, count i32) Moment {
+        const today = self.today()
+        const from = today.Local()
+        const moved = match unit {
+            Daily: from.AddDays(count)
+            Weekly: from.AddWeeks(count)
+            Monthly: from.AddMonths(count)
+            Yearly: from.AddYears(count)
+            None: { return today }
+        }
+        const time = moved else { return today }
+        MomentOf(time)
+    }
+
+    fn matchRelative(&self, index i32) i32 {
+        const word = self.at(index)
+        const next = self.at(index + 1)
+        if isOneOf(word, "today oggi") return self.setDay(self.today())
+        if isOneOf(word, "tomorrow domani tmrw") return self.setDay(self.today().AddDays(1))
+        if word == "dopodomani" return self.setDay(self.today().AddDays(2))
+        if isOneOf(word, "tonight stasera") {
+            if self.hour < 0 { self.setTime(clockTime { hour = 20 minute = 0 }) }
+            return self.setDay(self.today())
+        }
+        if word == "day" && next == "after" && self.at(index + 2) == "tomorrow" {
+            discard self.setDay(self.today().AddDays(2))
+            return 3
+        }
+        if isOneOf(word, "in tra fra") {
+            const count = countOf(next)
+            const unit = unitOf(self.at(index + 2))
+            if count <= 0 || unit == .None return 0
+            discard self.setDay(self.shifted(unit, count))
+            return 3
+        }
+        if (word == "next" && next == "week") || (word == "settimana" && isOneOf(next, "prossima prossimo")) {
+            const today = self.today()
+            discard self.setDay(today.AddDays(8 - today.Local().GetDayOfWeek()))
+            return 2
+        }
+        if (word == "next" && next == "month") || (word == "mese" && next == "prossimo") {
+            const day = self.shifted(.Monthly, 1).Local().GetYmd()
+            discard self.setDay(LocalMoment(day.Year, day.Month, 1, 0, 0))
+            return 2
+        }
+        0
+    }
+
+    fn matchWeekday(&self, index i32) i32 {
+        const word = self.at(index)
+        const lead = isOneOf(word, "on next this il questo questa")
+        const start = if lead { index + 1 } else { index }
+        const weekday = weekdayOf(self.at(start), lead)
+        if weekday == 0 return 0
+        var count = start - index + 1
+        if isOneOf(self.at(start + 1), "prossimo prossima") { count += 1 }
+        self.weekday = weekday
+        self.weekdayToday = isOneOf(word, "this questo questa")
+        self.year = 0
+        self.month = 0
+        self.day = 0
+        count
+    }
+
+    fn matchDate(&self, index i32) i32 {
+        var start = index
+        while start < index + 2 && isOneOf(self.at(start), "on il the") { start += 1 }
+        const first = self.at(start)
+        if first == "" return 0
+        if text.ByteLen(first) == 10 && texts.ByteAt(first, 4) == 45 && texts.ByteAt(first, 7) == 45 {
+            const parts = texts.Split(first, 45)
+            if parts.Len() != 3 || !allDigits(parts.At(0)) || !allDigits(parts.At(1)) || !allDigits(parts.At(2)) return 0
+            const year = leadingInt(parts.At(0))
+            const month = leadingInt(parts.At(1))
+            const day = leadingInt(parts.At(2))
+            if !validDate(year, month, day) return 0
+            self.keepDate(year, month, day)
+            return start - index + 1
+        }
+        const second = self.at(start + 1)
+        var day = numberOf(first)
+        var month = monthOf(second)
+        if day < 1 || day > 31 || month == 0 {
+            day = numberOf(second)
+            month = monthOf(first)
+            if day < 1 || day > 31 || month == 0 return 0
+        }
+        var count = start - index + 2
+        const third = self.at(start + 2)
+        var year = numberOf(third)
+        if year >= 1970 && year <= 2999 && text.ByteLen(third) == 4 {
+            count += 1
+        } else {
+            year = self.now.Local().GetYear()
+            if !validDate(year, month, day) || LocalMoment(year, month, day, 0, 0).Compare(self.today()) < 0 { year += 1 }
+        }
+        if !validDate(year, month, day) return 0
+        self.keepDate(year, month, day)
+        count
+    }
+
+    fn keepDate(&self, year i32, month i32, day i32) void {
+        self.year = year
+        self.month = month
+        self.day = day
+        self.weekday = 0
+    }
+
+    fn setRule(&self, rule String) i32 {
+        self.rrule = text.Copy(rule)
+        1
+    }
+
+    fn matchRepeat(&self, index i32) i32 {
+        const word = self.at(index)
+        if word == "daily" return self.setRule("FREQ=DAILY")
+        if word == "weekly" return self.setRule("FREQ=WEEKLY")
+        if word == "monthly" return self.setRule("FREQ=MONTHLY")
+        if isOneOf(word, "yearly annually") return self.setRule("FREQ=YEARLY")
+        if !isOneOf(word, "every ogni") return 0
+        const next = self.at(index + 1)
+        if next == "" return 0
+        const weekdays = isOneOf(next, "weekday weekdays feriale")
+        if weekdays || (next == "giorno" && self.at(index + 2) == "feriale") {
+            self.ruleWeekdays = true
+            discard self.setRule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+            return if weekdays { 2 } else { 3 }
+        }
+        const weekday = weekdayOf(next, true)
+        if weekday > 0 {
+            self.ruleWeekday = weekday
+            discard self.setRule("FREQ=WEEKLY;BYDAY=" + dayCode(weekday))
+            return 2
+        }
+        var every = 1
+        var consumed = 1
+        const count = countOf(next)
+        if isOneOf(next, "other altro") {
+            every = 2
+            consumed = 2
+        }
+        if count > 0 && !isOneOf(next, "a an") {
+            every = count
+            consumed = 2
+        }
+        const unit = unitOf(self.at(index + consumed))
+        if unit == .None return 0
+        const interval = if every > 1 { ";INTERVAL=" + format.I64(i64.From(every)) } else { "" }
+        discard self.setRule("FREQ=" + FrequencyRule(unit) + interval)
+        consumed + 1
+    }
+
+    fn matchPriority(self, index i32) Priority {
+        const word = self.at(index)
+        if isOneOf(word, "!high !h !urgent !alta !!!") return .High
+        if isOneOf(word, "!medium !med !media !!") return .Medium
+        if isOneOf(word, "!low !bassa") return .Low
+        .None
+    }
+
+    fn laterToday(self) bool {
+        const now = self.now.Local()
+        self.hour * 60 + self.minute > now.GetHour() * 60 + now.GetMinute()
+    }
+
+    fn firstDay(self) Option<Moment> {
+        const today = self.today()
+        if self.year > 0 return .Some(LocalMoment(self.year, self.month, self.day, 0, 0))
+        const passed = self.hour >= 0 && !self.laterToday()
+        if self.weekday > 0 {
+            var ahead = (self.weekday - today.Local().GetDayOfWeek() + 7) % 7
+            if ahead == 0 && !self.weekdayToday { ahead = 7 }
+            return .Some(today.AddDays(ahead))
+        }
+        if self.rrule == "" {
+            if self.hour < 0 return .None
+            return .Some(if passed { today.AddDays(1) } else { today })
+        }
+        if self.ruleWeekday == 0 && !self.ruleWeekdays return .Some(if passed { today.AddDays(1) } else { today })
+        var ahead = 0
+        while ahead < 7 {
+            const candidate = today.AddDays(ahead)
+            const weekday = candidate.Local().GetDayOfWeek()
+            const fits = if self.ruleWeekday > 0 { weekday == self.ruleWeekday } else { weekday <= 5 }
+            if fits && (ahead > 0 || !passed) return .Some(candidate)
+            ahead += 1
+        }
+        .None
+    }
+
+    fn readTag(&self, index i32, ignored col.Vec<String>, &tags col.Vec<String>) bool {
+        const typed = col.TextAt(self.typed, index)
+        if !text.StartsWith(typed, "#") || text.ByteLen(typed) <= 1 return false
+        const tag = cleanTag(typed)
+        if tag == "" || holdsFold(ignored, tag) return false
+        if !holdsFold(tags, tag) { tags.Push($tag) }
+        self.take(index, 1)
+        true
+    }
+
+    fn readDate(&self, index i32) bool {
+        var count = self.matchRelative(index)
+        if count == 0 { count = self.matchDate(index) }
+        if count == 0 { count = self.matchWeekday(index) }
+        if count == 0 return false
+        self.take(index, count)
+        if isOneOf(self.at(index - 1), "by due before entro per for") { self.take(index - 1, 1) }
+        true
+    }
+
+    fn rest(self) String {
+        var rest = texts.NewList()
+        var index = 0
+        while index < self.typed.Len() {
+            if !self.isUsed(index) { rest.Append(col.TextAt(self.typed, index)) }
+            index += 1
+        }
+        texts.Trim(texts.Join(rest, " "))
+    }
+}
+
+fn holdsFold(values col.Vec<String>, wanted String) bool {
+    var found = false
+    values.Each(fn(index i32, value String) void capture(&found, wanted) {
+        discard index
+        if sameFold(value, wanted) { found = true }
+    })
+    found
+}
+
+fn newQuickParser(line String, now Moment) quickParser {
+    var parser = quickParser {
+        typed = col.NewVec<String>()
+        words = col.NewVec<String>()
+        used = col.NewVec<bool>()
+        now = now
+        year = 0
+        month = 0
+        day = 0
+        hour = -1
+        minute = 0
+        weekday = 0
+        weekdayToday = false
+        rrule = ""
+        ruleWeekday = 0
+        ruleWeekdays = false
+    }
+    const words = texts.Split(texts.Replace(texts.Replace(line, "\t", " "), "\n", " "), 32)
+    var index = 0
+    while index < words.Len() {
+        const word = words.At(index)
+        index += 1
+        if word == "" continue
+        parser.words.Push(normalizedWord(word))
+        parser.typed.Push($word)
+        parser.used.Push(false)
+    }
+    parser
+}
+
+/// Reads a line typed in a hurry, such as "Call Anna tomorrow 5pm #work".
+fn ParseQuickEntry(line String, now Moment) QuickEntry {
+    ParseQuickEntryWith(line, now, QuickOptions { Dates = true Repeats = true Priorities = true IgnoredTags = col.NewVec<String>() })
+}
+
+/// Reads only some parts of a line, leaving the others in the title.
+fn ParseQuickEntryWith(line String, now Moment, options QuickOptions) QuickEntry {
+    var parser = newQuickParser(line, now)
+    var tags = col.NewVec<String>()
+    var priority Priority = .None
+    var index = -1
+    while index + 1 < parser.words.Len() {
+        index += 1
+        if parser.isUsed(index) || parser.readTag(index, options.IgnoredTags, &tags) continue
+        if options.Priorities && parser.matchPriority(index) != .None {
+            priority = parser.matchPriority(index)
+            parser.take(index, 1)
+            continue
+        }
+        if options.Repeats {
+            const count = parser.matchRepeat(index)
+            if count > 0 {
+                parser.take(index, count)
+                continue
+            }
+        }
+        if !options.Dates || parser.readDate(index) continue
+        const count = parser.matchTime(index)
+        if count > 0 { parser.take(index, count) }
+    }
+    const rest = parser.rest()
+    var entry = QuickEntry {
+        Title = if rest != "" { rest } else { texts.Trim(line) }
+        Due = .None
+        DueHasTime = false
+        Rrule = text.Copy(parser.rrule)
+        Priority = priority
+        Tags = tags
+    }
+    const first = parser.firstDay() else { return entry }
+    entry.Due = .Some(first)
+    if parser.hour >= 0 {
+        const day = first.Local().GetYmd()
+        entry.Due = .Some(LocalMoment(day.Year, day.Month, day.Day, parser.hour, parser.minute))
+        entry.DueHasTime = true
+    }
+    entry
+}

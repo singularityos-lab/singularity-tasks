@@ -1,0 +1,148 @@
+package main
+
+import sinty
+import std.text
+import tasks
+import texts
+
+struct busState {
+    tasks Option<own sinty.Export>
+    collabTask Option<own sinty.Export>
+    collabList Option<own sinty.Export>
+}
+
+@threadlocal
+var exported busState = busState { tasks = .None collabTask = .None collabList = .None }
+
+fn tasksBusCode() u64 { 2 }
+
+fn collabTaskCode() u64 { 3 }
+
+fn collabListCode() u64 { 4 }
+
+fn tasksBusXml() String {
+    "<node><interface name='dev.sinty.Tasks1'>" +
+        "<method name='AddTask'><arg type='s' name='text' direction='in'/><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='AddLinkedTask'><arg type='s' name='uid' direction='in'/><arg type='s' name='text' direction='in'/></method>" +
+        "<method name='SetCompleted'><arg type='s' name='uid' direction='in'/><arg type='b' name='done' direction='in'/></method>" +
+        "<method name='ShowTask'><arg type='s' name='uid' direction='in'/></method>" +
+        "<method name='GetStates'><arg type='as' name='uids' direction='in'/><arg type='a{sb}' name='result' direction='out'/></method>" +
+        "<signal name='Changed'/></interface></node>"
+}
+
+fn collabXml(name String) String {
+    "<node><interface name='" + name + "'>" +
+        "<method name='Receive'><arg type='s' name='title' direction='in'/><arg type='s' name='payload' direction='in'/>" +
+        "<arg type='s' name='from' direction='in'/></method>" +
+        "<method name='Join'><arg type='s' name='session' direction='in'/><arg type='s' name='title' direction='in'/>" +
+        "<arg type='s' name='snapshot' direction='in'/><arg type='s' name='role' direction='in'/>" +
+        "<arg type='s' name='from' direction='in'/></method></interface></node>"
+}
+
+fn exportAt(host sinty.AppHost, path String, xml String, iface String, code u64) Option<own sinty.Export> {
+    const bus = host.Application.Bus() else { return .None }
+    match sinty.ExportCalls(bus, path, xml, iface, host.Emitter(), code) {
+        Ok(held): .Some($held)
+        Err(problem): {
+            warnTasks(problem)
+            .None
+        }
+    }
+}
+
+/// Serves the tasks to other programs, and takes the tasks and lists other people send.
+fn exportTasksBus(host sinty.AppHost) void {
+    var served = exportAt(host, "/dev/sinty/tasks/Tasks", tasksBusXml(), "dev.sinty.Tasks1", tasksBusCode())
+    var single = exportAt(host, "/dev/sinty/tasks/Collab/Task", collabXml("dev.sinty.Collab.Task1"), "dev.sinty.Collab.Task1", collabTaskCode())
+    var list = exportAt(host, "/dev/sinty/tasks/Collab/TaskList", collabXml("dev.sinty.Collab.TaskList1"), "dev.sinty.Collab.TaskList1",
+        collabListCode())
+    exported.Edit(fn(&state busState) void capture(&served, &single, &list) {
+        state.tasks = replace served with .None
+        state.collabTask = replace single with .None
+        state.collabList = replace list with .None
+    })
+    OnStoreChanged(fn() void {
+        withHost(fn(running sinty.AppHost) void {
+            const bus = running.Application.Bus() else { return }
+            bus.Emit("/dev/sinty/tasks/Tasks", "dev.sinty.Tasks1", "Changed", sinty.VariantTuple0())
+        })
+    })
+}
+
+/// Takes the objects off the bus.
+fn closeTasksBus() void {
+    exported.Edit(fn(&state busState) void {
+        state.tasks = .None
+        state.collabTask = .None
+        state.collabList = .None
+    })
+}
+
+fn failCall(call sinty.Call, name String, message String) void {
+    call.Invocation.Fail("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark." + name, message)
+}
+
+/// Answers dev.sinty.Tasks1.
+fn answerTasksBus($call sinty.Call) void {
+    const method = text.Copy(call.Invocation.Method)
+    if method == "AddTask" {
+        const added = quickAddText(call.Parameters.At(0).Text(), false) else {
+            failCall(call, "Code13", tasks.Tr("Couldn't add the task"))
+            return
+        }
+        call.Invocation.Return(sinty.VariantTuple1(sinty.VariantText(added.Uid)))
+        return
+    }
+    if method == "GetStates" {
+        call.Invocation.Return(sinty.VariantTuple1(statesOf(call.Parameters.At(0).Strings())))
+        return
+    }
+    if method == "AddLinkedTask" { addLinkedTask(call.Parameters.At(0).Text(), call.Parameters.At(1).Text()) }
+    if method == "SetCompleted" { changeDone(call.Parameters.At(0).Text(), call.Parameters.At(1).Bool()) }
+    if method == "ShowTask" { revealTask(call.Parameters.At(0).Text()) }
+    call.Invocation.ReturnEmpty()
+}
+
+fn changeDone(uid String, done bool) void {
+    const item = taskByUid(uid) else { return }
+    if item.Completed != done { setTaskDone(uid, done) }
+}
+
+fn statesOf(uids texts.List) sinty.Variant {
+    var states = sinty.NewVariantBuilder("a{sb}")
+    var index = 0
+    while index < uids.Len() {
+        const uid = uids.At(index)
+        index += 1
+        const item = taskByUid(uid) else { continue }
+        states.AddPlainEntry(uid, sinty.VariantBool(item.Completed))
+    }
+    states.End()
+}
+
+/// Takes a task another person sent.
+fn answerCollabTask($call sinty.Call) void {
+    if call.Invocation.Method == "Join" {
+        failCall(call, "Code15", "single tasks are not shared in a session")
+        return
+    }
+    withHost(fn(host sinty.AppHost) void { host.Hold() })
+    const problem = receiveTask(call.Parameters.At(1).Text(), call.Parameters.At(2).Text())
+    if problem != "" { failCall(call, "Code35", problem) } else { call.Invocation.ReturnEmpty() }
+    withHost(fn(host sinty.AppHost) void { host.Release() })
+}
+
+/// Joins a list another person shares.
+fn answerCollabList($call sinty.Call) void {
+    if call.Invocation.Method == "Receive" {
+        failCall(call, "Code15", "lists are shared in a session")
+        return
+    }
+    joinList(
+        call.Parameters.At(0).Text(),
+        call.Parameters.At(1).Text(),
+        call.Parameters.At(2).Text(),
+        call.Parameters.At(4).Text()
+    )
+    call.Invocation.ReturnEmpty()
+}

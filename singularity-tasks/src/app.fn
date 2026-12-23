@@ -1,0 +1,741 @@
+package main
+
+import gvariant
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import tasks
+import texts
+import xdg
+
+struct appState {
+    host Option<sinty.AppHost>
+    path String
+    loadError String
+    showCompleted bool
+    lastView String
+    lastList String
+    saveSource u32
+    reminderSource u32
+    tickSource u32
+    focusSource u32
+    saveFailed bool
+    settings Option<gio.Settings>
+    timer tasks.FocusTimer
+    newTask bool
+    hidden bool
+    held bool
+    begun bool
+}
+
+@threadlocal
+var app appState = appState {
+    host = .None
+    path = tasks.DefaultStoragePath()
+    loadError = ""
+    showCompleted = true
+    lastView = "today"
+    lastList = ""
+    saveSource = 0
+    reminderSource = 0
+    tickSource = 0
+    focusSource = 0
+    saveFailed = false
+    settings = .None
+    timer = tasks.NewFocusTimer()
+    newTask = false
+    hidden = false
+    held = false
+    begun = false
+}
+
+fn hostNow() Option<sinty.AppHost> {
+    app.With(fn(state appState) Option<sinty.AppHost> {
+        match state.host {
+            Some(found): .Some(sinty.AppHost { Application = sinty.ApplicationHandle(found.Application) })
+            None: .None
+        }
+    })
+}
+
+fn withHost(use fn(sinty.AppHost) void) void {
+    const host = hostNow() else { return }
+    use(host)
+}
+
+fn warnTasks(message String) void { sit.Warning("tasks", "tasks: " + message) }
+
+fn lastView() String { app.With(fn(state appState) String { text.Copy(state.lastView) }) }
+
+fn lastList() String { app.With(fn(state appState) String { text.Copy(state.lastList) }) }
+
+fn rememberView(id String, listId String) void {
+    app.Edit(fn(&state appState) void capture(id, listId) {
+        state.lastView = text.Copy(id)
+        if text.ByteLen(listId) > 0 { state.lastList = text.Copy(listId) }
+    })
+}
+
+fn showsCompleted() bool { app.With(fn(state appState) bool { state.showCompleted }) }
+
+fn hasLoadError() bool { app.With(fn(state appState) bool { state.loadError != "" }) }
+
+fn takeLoadError() String {
+    const problem = app.With(fn(state appState) String { text.Copy(state.loadError) })
+    if problem == "" return ""
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        app.Edit(fn(&state appState) void { state.loadError = "" })
+        false
+    })
+    problem
+}
+
+fn withSettings<T>($fallback T, read fn(gio.Settings) T) T {
+    var answer = fallback
+    app.With(fn(state appState) void capture(&answer, read) {
+        match state.settings {
+            Some(settings): { answer = read(settings) }
+            None: {}
+        }
+    })
+    answer
+}
+
+fn configPath() String { xdg.ConfigHome() + "/singularity/tasks.ini" }
+
+fn loadConfig() void {
+    const file = keyfile.Open(configPath(), keyfile.NoFlags()) else { return }
+    const completed = file.Boolean("tasks", "show-completed") else { return }
+    app.Edit(fn(&state appState) void capture(completed) { state.showCompleted = completed })
+    const section = file.String("tasks", "view") else { return }
+    app.Edit(fn(&state appState) void capture(section) { state.lastView = text.Copy(section) })
+    const list = file.String("tasks", "list") else { return }
+    app.Edit(fn(&state appState) void capture(list) { state.lastList = text.Copy(list) })
+}
+
+fn saveConfig() void {
+    var file = keyfile.New()
+    discard file.SetBoolean("tasks", "show-completed", showsCompleted())
+    discard file.SetString("tasks", "view", lastView())
+    discard file.SetString("tasks", "list", lastList())
+    discard gio.MkdirWithParents(xdg.ConfigHome() + "/singularity", 448)
+    const problem = writeCalendar(configPath(), file.Text())
+    if problem != "" { warnTasks(problem) }
+}
+
+fn setShowCompleted(shown bool) void {
+    app.Edit(fn(&state appState) void capture(shown) { state.showCompleted = shown })
+    withHost(fn(host sinty.AppHost) void capture(shown) {
+        const command = host.Application.Native.LookupAction("show-completed") else { return }
+        command.SetState(gvariant.Bool(shown))
+    })
+    saveConfig()
+    NotifyStore()
+}
+
+fn toggleShowCompleted() void { setShowCompleted(!showsCompleted()) }
+
+/// Adds a task from one typed line, to the last list used.
+fn quickAddText(typed String, dueToday bool) Option<tasks.Todo> {
+    const line = texts.Trim(typed)
+    if line == "" || hasLoadError() return .None
+    const now = tasks.NowLocal()
+    const parsed = tasks.ParseQuickEntry(line, now)
+    if texts.Trim(parsed.Title) == "" return .None
+    const wanted = lastList()
+    const added = editStore<Option<tasks.Todo>>(fn(&store tasks.TaskStore) Option<tasks.Todo> capture(parsed, now, wanted, dueToday) {
+        const list = usableList(&store, wanted)
+        const fresh = store.AddTask(list.Id, parsed.Title, "")
+        discard store.Edit(fresh.Key, fn(&item tasks.Todo) void capture(parsed, now, dueToday) {
+            fillFromQuickEntry(&item, parsed)
+            if parsed.Due.IsNone() && dueToday { item.Due = .Some(now.DayStart()) }
+        })
+        store.Task(fresh.Key)
+    })
+    scheduleSave()
+    NotifyStore()
+    rescheduleReminders()
+    added
+}
+
+fn usableList(&store tasks.TaskStore, wanted String) tasks.TaskList {
+    match store.List(wanted) {
+        Some(found): { if !found.ReadOnly return found }
+        None: {}
+    }
+    store.EnsureList()
+}
+
+/// Saves after a short pause.
+fn scheduleSave() void {
+    stopSaveTimer()
+    const id = sit.AddTimeout(sit.PriorityDefault(), 400, fn() bool {
+        app.Edit(fn(&state appState) void { state.saveSource = 0 })
+        flush()
+        false
+    })
+    app.Edit(fn(&state appState) void capture(id) { state.saveSource = id })
+}
+
+fn stopSaveTimer() void {
+    const waiting = app.Edit(fn(&state appState) u32 { replace state.saveSource with 0 })
+    if waiting != 0 { discard sit.RemoveSource(waiting) }
+}
+
+fn storagePath() String { app.With(fn(state appState) String { text.Copy(state.path) }) }
+
+fn saveEverything() String {
+    const metadata = saveOnlineMetadata()
+    if metadata != "" return metadata
+    const path = storagePath()
+    const problem = readStore<String>(fn(store tasks.TaskStore) String capture(path) { tasks.SaveStore(path, store) })
+    if problem == "" { exportCalendar() }
+    problem
+}
+
+/// Sends edits to the accounts and writes everything now.
+fn flush() void {
+    stopSaveTimer()
+    pushOnline()
+    const nothing = readStore<bool>(fn(store tasks.TaskStore) bool { store.Tasks.Len() == 0 && store.Lists.Len() == 0 })
+    if hasLoadError() && nothing return
+    const problem = saveEverything()
+    const failed = app.Edit(fn(&state appState) bool capture(problem) { replace state.saveFailed with problem != "" })
+    if problem == "" return
+    warnTasks(problem)
+    if failed return
+    const window = openTasksWindow() else { return }
+    window.ShowError(tasks.Tr("Can't Save Your Tasks"), problem)
+}
+
+/// Writes the feed the calendar shows, or removes it when it is turned off.
+fn exportCalendar() void {
+    const enabled = withSettings<bool>(true, fn(settings gio.Settings) bool { settings.GetBoolean("show-in-calendar") })
+    const written = readStore<Result<bool, String>>(fn(store tasks.TaskStore) Result<bool, String> capture(enabled) {
+        tasks.WriteCalendarFeed(store, tasks.CalendarFeedFolder(), enabled)
+    })
+    match written {
+        Ok(changed): { discard changed }
+        Err(problem): warnTasks(problem)
+    }
+}
+
+fn nowSeconds() i64 { gio.GetRealTime() / 1000000 }
+
+fn focusTimer() tasks.FocusTimer { app.With(fn(state appState) tasks.FocusTimer { state.timer.Copy() }) }
+
+fn focusTaskUid() String {
+    app.With(fn(state appState) String { if state.timer.Running() { text.Copy(state.timer.TaskUid) } else { "" } })
+}
+
+fn editTimer(change fn(&tasks.FocusTimer) void) void {
+    app.Edit(fn(&state appState) void capture(change) { change(&state.timer) })
+    while true {
+        const event = app.Edit(fn(&state appState) Option<tasks.FocusEvent> { state.timer.TakeEvent() }) else { break }
+        focusFinished(event)
+    }
+}
+
+fn withdraw(id String) void { withHost(fn(host sinty.AppHost) void capture(id) { host.Application.WithdrawNotification(id) }) }
+
+fn notify(id String, notification sinty.AppNotification) void {
+    withHost(fn(host sinty.AppHost) void capture(id, notification) { host.Application.SendNotification(id, notification) })
+}
+
+/// Starts the focus timer on a task.
+fn startFocus(item tasks.Todo) void {
+    const now = nowSeconds()
+    const focus = withSettings<i32>(25, fn(settings gio.Settings) i32 { settings.GetInt("focus-minutes") })
+    const rest = withSettings<i32>(5, fn(settings gio.Settings) i32 { settings.GetInt("break-minutes") })
+    if focusTimer().Running() { editTimer(fn(&timer tasks.FocusTimer) void capture(now) { discard timer.Stop(now) }) }
+    editTimer(fn(&timer tasks.FocusTimer) void capture(now, focus, rest, item) {
+        timer.FocusLength = focus * 60
+        timer.BreakLength = rest * 60
+        timer.Start(item.Uid, now)
+    })
+    withdraw("focus")
+    ensureFocusTick()
+    focusChanged()
+}
+
+/// Pauses the focus timer, or goes on.
+fn toggleFocusPause() void {
+    if !focusTimer().Running() return
+    const now = nowSeconds()
+    editTimer(fn(&timer tasks.FocusTimer) void capture(now) { if timer.Paused { timer.Resume(now) } else { timer.Pause(now) } })
+    focusChanged()
+}
+
+/// Stops the focus timer.
+fn stopFocus() void {
+    if !focusTimer().Running() return
+    const now = nowSeconds()
+    editTimer(fn(&timer tasks.FocusTimer) void capture(now) { discard timer.Stop(now) })
+    focusChanged()
+}
+
+fn focusChanged() void {
+    const running = focusTimer().Running()
+    withHost(fn(host sinty.AppHost) void capture(running) {
+        const native = host.Application.Native
+        match native.LookupAction("focus-pause") {
+            Some(command): command.SetEnabled(running)
+            None: {}
+        }
+        match native.LookupAction("focus-stop") {
+            Some(command): command.SetEnabled(running)
+            None: {}
+        }
+    })
+    const window = openTasksWindow() else { return }
+    if window.SyncFocus() { window.ReloadDetail() }
+}
+
+fn ensureFocusTick() void {
+    if app.With(fn(state appState) bool { state.focusSource != 0 }) return
+    const id = sit.AddTimeout(sit.PriorityDefault(), 500, fn() bool {
+        const now = nowSeconds()
+        editTimer(fn(&timer tasks.FocusTimer) void capture(now) { timer.Tick(now) })
+        focusChanged()
+        if focusTimer().Running() return true
+        app.Edit(fn(&state appState) void { state.focusSource = 0 })
+        false
+    })
+    app.Edit(fn(&state appState) void capture(id) { state.focusSource = id })
+}
+
+fn focusFinished(event tasks.FocusEvent) void {
+    const found = taskByUid(event.TaskUid)
+    var title = tasks.Tr("Untitled Task")
+    var open = false
+    match found {
+        Some(item): {
+            title = shownTitle(item, title)
+            open = !item.Trashed() && !item.Completed
+            if event.Seconds > 0 {
+                const seconds = event.Seconds
+                editTask(item.Key, fn(&changed tasks.Todo) void capture(seconds) { changed.FocusSeconds += seconds })
+                scheduleSave()
+                NotifyStore()
+            }
+        }
+        None: {}
+    }
+    match event.Finished {
+        Focus: notifyFocusDone(event.TaskUid, title, open)
+        Break: notifyBreakDone(event.TaskUid, title, open)
+        Idle: {}
+    }
+}
+
+fn notifyFocusDone(uid String, title String, open bool) void {
+    const minutes = app.With(fn(state appState) i32 { state.timer.BreakLength / 60 })
+    var notification = sinty.NewAppNotification(tasks.Tr("Focus Session Done"))
+    const body = tasks.TrN("%s. Time for a %d minute break.", "%s. Time for a %d minute break.", minutes)
+    notification.Body = i18n.Fill2(body, title, format.I32(minutes))
+    notification.Icon = "dev.sinty.tasks"
+    notification.SetDefaultAction("app.show-task", .Some(sinty.VariantText(uid)))
+    if open { notification.AddButton(tasks.Tr("Mark Done"), "app.complete-task", .Some(sinty.VariantText(uid))) }
+    notification.AddButton(tasks.Tr("Skip Break"), "app.focus-stop", .None)
+    notify("focus", notification)
+}
+
+fn notifyBreakDone(uid String, title String, open bool) void {
+    var notification = sinty.NewAppNotification(tasks.Tr("Break Is Over"))
+    notification.Body = i18n.Fill1(tasks.Tr("Ready for another focus session on %s?"), title)
+    notification.Icon = "dev.sinty.tasks"
+    notification.SetDefaultAction("app.show-task", .Some(sinty.VariantText(uid)))
+    if open { notification.AddButton(tasks.Tr("Focus Again"), "app.focus-task", .Some(sinty.VariantText(uid))) }
+    notify("focus", notification)
+}
+
+fn stopReminderTimer() void {
+    const waiting = app.Edit(fn(&state appState) u32 { replace state.reminderSource with 0 })
+    if waiting != 0 { discard sit.RemoveSource(waiting) }
+}
+
+/// Sets the timer of the next reminder within an hour.
+fn rescheduleReminders() void {
+    stopReminderTimer()
+    const now = tasks.NowLocal()
+    const next = readStore<Option<tasks.Moment>>(fn(store tasks.TaskStore) Option<tasks.Moment> capture(now) {
+        store.NextReminder(now)
+    }) else { return }
+    const wait = next.Unix() - now.Unix()
+    if wait > 3600 return
+    const least i64 = 1
+    const seconds = u32.From(if wait < 1 { least } else { wait }) else { return }
+    const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), seconds, fn() bool {
+        app.Edit(fn(&state appState) void { state.reminderSource = 0 })
+        checkReminders()
+        rescheduleReminders()
+        false
+    })
+    app.Edit(fn(&state appState) void capture(id) { state.reminderSource = id })
+}
+
+fn reminderBody(item tasks.Todo, now tasks.Moment) String {
+    const bodyFound = if item.Due.IsSome() { i18n.Fill1(tasks.Tr("Due %s"), tasks.FormatDue(item, now)) } else { "" }
+    var body = $bodyFound
+    const notes = texts.Trim(item.Notes)
+    if notes == "" return body
+    const first = texts.Split(notes, 10).At(0)
+    if body == "" return first
+    body + "\n" + first
+}
+
+fn checkReminders() void {
+    const now = tasks.NowLocal()
+    const due = readStore<col.Vec<tasks.Todo>>(fn(store tasks.TaskStore) col.Vec<tasks.Todo> capture(now) { store.DueReminders(now) })
+    if due.Len() == 0 return
+    due.Each(fn(index i32, item tasks.Todo) void capture(now) {
+        discard index
+        var notification = sinty.NewAppNotification(shownTitle(item, tasks.Tr("Task Reminder")))
+        notification.Body = reminderBody(item, now)
+        notification.Icon = "dev.sinty.tasks"
+        notification.SetDefaultAction("app.show-task", .Some(sinty.VariantText(item.Uid)))
+        notification.AddButton(tasks.Tr("Mark as Done"), "app.complete-task", .Some(sinty.VariantText(item.Uid)))
+        notify("task-" + item.Uid, notification)
+        const reminder = item.ReminderTime() else { return }
+        const seconds = reminder.Unix()
+        editTask(item.Key, fn(&changed tasks.Todo) void capture(seconds) { changed.Reminded = seconds })
+    })
+    scheduleSave()
+}
+
+fn backgroundEnabled() bool {
+    const settings = sinty.SafeSettings("dev.sinty.tasks") else { return false }
+    if !sinty.SchemaKeys("dev.sinty.tasks").Contains("reminders-in-background") return false
+    settings.GetBoolean("reminders-in-background")
+}
+
+fn syncBackground() void {
+    const want = withSettings<bool>(false, fn(settings gio.Settings) bool { settings.GetBoolean("reminders-in-background") })
+    const held = app.Edit(fn(&state appState) bool capture(want) { replace state.held with want })
+    if want && !held { withHost(fn(host sinty.AppHost) void { host.Hold() }) }
+    if !want && held { withHost(fn(host sinty.AppHost) void { host.Release() }) }
+}
+
+/// Opens the window, builds it when there is none and presents it.
+fn showWindow() void {
+    if app.Edit(fn(&state appState) bool { replace state.hidden with false }) {
+        syncBackground()
+        return
+    }
+    withHost(fn(host sinty.AppHost) void {
+        const window = match openTasksWindow() {
+            Some(open): open
+            None: NewTasksWindow(host)
+        }
+        window.Shell.Present()
+        if app.Edit(fn(&state appState) bool { replace state.newTask with false }) { window.FocusAdd() }
+    })
+}
+
+fn importFiles(files texts.List) void {
+    const window = openTasksWindow() else { return }
+    var index = 0
+    while index < files.Len() {
+        window.ImportCalendar(files.At(index))
+        index += 1
+    }
+}
+
+fn openAppSettings() void {
+    if !sinty.OpenAppSettings("dev.sinty.tasks") { warnTasks("the settings could not be opened") }
+}
+
+fn setTaskDone(uid String, done bool) void {
+    const item = taskByUid(uid) else { return }
+    const key = item.Key
+    discard editStore<Option<tasks.Todo>>(fn(&store tasks.TaskStore) Option<tasks.Todo> capture(key, done) {
+        store.SetCompleted(key, done, tasks.NowUtc())
+    })
+    scheduleSave()
+    NotifyStore()
+    if done { withdraw("task-" + uid) }
+}
+
+fn addLinkedTask(uid String, typed String) void {
+    if uid == "" || taskByUid(uid).IsSome() return
+    const added = quickAddText(typed, false) else { return }
+    editTask(added.Key, fn(&item tasks.Todo) void capture(uid) { item.Uid = text.Copy(uid) })
+}
+
+fn revealTask(uid String) void {
+    showWindow()
+    const window = openTasksWindow() else { return }
+    window.RevealTask(uid)
+}
+
+fn addAppCommands(host sinty.AppHost) void {
+    const native = host.Application.Native
+    const completed = sit.NewSimpleActionStateful("show-completed", .None, gvariant.Bool(showsCompleted()))
+    discard completed.OnActivate(fn(parameter Option<gvariant.Variant>) void {
+        discard parameter
+        toggleShowCompleted()
+    })
+    native.AddAction(completed)
+    discard host.AddValueCommand("show-task", "s", fn(value sinty.Variant) void { revealTask(value.Text()) })
+    discard host.AddCommand("new-task", fn() void {
+        showWindow()
+        const window = openTasksWindow() else { return }
+        window.FocusAdd()
+    })
+    discard host.AddCommand("show-today", fn() void {
+        showWindow()
+        const window = openTasksWindow() else { return }
+        window.Shell.RunCommand("view-today")
+    })
+    discard host.AddValueCommand("add-task", "s", fn(value sinty.Variant) void { discard quickAddText(value.Text(), false) })
+    discard host.AddValueCommand("add-task-today", "s", fn(value sinty.Variant) void { discard quickAddText(value.Text(), true) })
+    discard host.AddValueCommand("add-linked-task", "(ss)", fn(value sinty.Variant) void {
+        addLinkedTask(value.At(0).Text(), value.At(1).Text())
+    })
+    discard host.AddValueCommand("set-task-completed", "(sb)", fn(value sinty.Variant) void {
+        const uid = value.At(0).Text()
+        const done = value.At(1).Bool()
+        const item = taskByUid(uid) else { return }
+        if item.Completed != done { setTaskDone(uid, done) }
+    })
+    discard host.AddValueCommand("complete-task", "s", fn(value sinty.Variant) void { setTaskDone(value.Text(), true) })
+    discard host.AddCommand("settings", fn() void { openAppSettings() })
+    discard host.AddValueCommand("focus-task", "s", fn(value sinty.Variant) void {
+        const item = taskByUid(value.Text()) else { return }
+        if !item.Trashed() { startFocus(item) }
+    })
+    host.AddCommand("focus-pause", fn() void { toggleFocusPause() }).SetEnabled(false)
+    host.AddCommand("focus-stop", fn() void { stopFocus() }).SetEnabled(false)
+}
+
+fn addAccels(host sinty.AppHost) void {
+    const native = host.Application.Native
+    native.SetAccelsForAction("app.quit", ["<Control>q"])
+    native.SetAccelsForAction("win.new-task", ["<Control>n"])
+    native.SetAccelsForAction("win.new-list", ["<Control><Shift>n"])
+    native.SetAccelsForAction("win.import", ["<Control>o"])
+    native.SetAccelsForAction("win.export-list", ["<Control>e"])
+    native.SetAccelsForAction("win.export-all", ["<Control><Shift>e"])
+    native.SetAccelsForAction("win.find", ["<Control>f"])
+    native.SetAccelsForAction("win.rename-list", ["F2"])
+    native.SetAccelsForAction("win.view-today", ["<Control>1"])
+    native.SetAccelsForAction("win.view-upcoming", ["<Control>2"])
+    native.SetAccelsForAction("win.view-trash", ["<Control>3"])
+    native.SetAccelsForAction("app.show-completed", ["<Control>h"])
+    native.SetAccelsForAction("app.settings", ["<Control>comma"])
+    native.SetAccelsForAction("win.focus-task", ["<Control>t"])
+    native.SetAccelsForAction("app.focus-pause", ["<Control>p"])
+    native.SetAccelsForAction("app.focus-stop", ["<Control><Shift>t"])
+    native.SetAccelsForAction("win.close", ["<Control>w"])
+    native.SetAccelsForAction("win.sync-now", ["<Control>r"])
+}
+
+fn addEntry(menu sit.Menu, label String, command String) void { menu.Append(.Some(text.Copy(label)), .Some(text.Copy(command))) }
+
+fn addSection(menu sit.Menu, section sit.Menu) void { menu.AppendSection(.None, section) }
+
+fn fileMenu() sit.Menu {
+    const file = sit.NewMenu()
+    const fresh = sit.NewMenu()
+    addEntry(fresh, tasks.Tr("New Task"), "win.new-task")
+    addEntry(fresh, tasks.Tr("New List…"), "win.new-list")
+    addSection(file, fresh)
+    const sync = sit.NewMenu()
+    addEntry(sync, tasks.Tr("Sync Now"), "win.sync-now")
+    addSection(file, sync)
+    const files = sit.NewMenu()
+    addEntry(files, tasks.Tr("Import…"), "win.import")
+    addEntry(files, tasks.Tr("Export List…"), "win.export-list")
+    addEntry(files, tasks.Tr("Export All Lists…"), "win.export-all")
+    addSection(file, files)
+    const leave = sit.NewMenu()
+    addEntry(leave, tasks.Tr("Close Window"), "win.close")
+    addEntry(leave, tasks.Tr("Quit"), "app.quit")
+    addSection(file, leave)
+    file
+}
+
+fn changeMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const items = sit.NewMenu()
+    addEntry(items, tasks.Tr("Find"), "win.find")
+    addEntry(items, tasks.Tr("Move Task to Trash"), "win.delete-task")
+    addSection(menu, items)
+    const lists = sit.NewMenu()
+    addEntry(lists, tasks.Tr("Rename List…"), "win.rename-list")
+    addEntry(lists, tasks.Tr("Clear Done Tasks"), "win.clear-completed")
+    addEntry(lists, tasks.Tr("Delete List…"), "win.delete-list")
+    addEntry(lists, tasks.Tr("Empty Trash…"), "win.empty-trash")
+    addSection(menu, lists)
+    const focus = sit.NewMenu()
+    addEntry(focus, tasks.Tr("Start Focus Timer"), "win.focus-task")
+    addEntry(focus, tasks.Tr("Pause or Resume Focus Timer"), "app.focus-pause")
+    addEntry(focus, tasks.Tr("Stop Focus Timer"), "app.focus-stop")
+    addSection(menu, focus)
+    const settings = sit.NewMenu()
+    addEntry(settings, tasks.Tr("Settings"), "app.settings")
+    addSection(menu, settings)
+    menu
+}
+
+fn sectionsMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const sections = sit.NewMenu()
+    addEntry(sections, tasks.Tr("Today"), "win.view-today")
+    addEntry(sections, tasks.Tr("Upcoming"), "win.view-upcoming")
+    addEntry(sections, tasks.Tr("Trash"), "win.view-trash")
+    addSection(menu, sections)
+    const done = sit.NewMenu()
+    addEntry(done, tasks.Tr("Show Done Tasks"), "app.show-completed")
+    addSection(menu, done)
+    menu
+}
+
+fn addMenus(host sinty.AppHost) void {
+    const menu = sit.NewMenu()
+    menu.AppendSubmenu(.Some(tasks.Tr("File")), fileMenu())
+    menu.AppendSubmenu(.Some(tasks.Tr("Edit")), changeMenu())
+    menu.AppendSubmenu(.Some(tasks.Tr("View")), sectionsMenu())
+    host.Application.Native.SetMenubar(menu)
+}
+
+fn addStyle(host sinty.AppHost) void {
+    host.AddIcons("singularity-tasks/icons")
+    const path = sinty.FindData("singularity-tasks/style.css")
+    const display = sit.DisplayGetDefault() else { return }
+    if path == "" return
+    const provider = sit.NewCssProvider()
+    provider.LoadFromPath(path)
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+fn openSettings() void {
+    const settings = sinty.SafeSettings("dev.sinty.tasks") else { return }
+    discard settings.OnChanged("show-in-calendar", fn(key String) void {
+        discard key
+        exportCalendar()
+    })
+    discard settings.OnChanged("reminders-in-background", fn(key String) void {
+        discard key
+        syncBackground()
+    })
+    var pending Option<gio.Settings> = .Some(settings)
+    app.Edit(fn(&state appState) void capture(&pending) { state.settings = replace pending with .None })
+}
+
+fn loadTasks() void {
+    const path = storagePath()
+    match tasks.LoadStore(path) {
+        Ok(found): {
+            const loaded = found else { return }
+            var pending Option<tasks.TaskStore> = .Some(loaded)
+            editStore<void>(fn(&store tasks.TaskStore) void capture(&pending) {
+                match replace pending with .None {
+                    Some(fresh): { store = fresh }
+                    None: {}
+                }
+            })
+        }
+        Err(problem): app.Edit(fn(&state appState) void capture(problem) { state.loadError = text.Copy(problem) })
+    }
+}
+
+/// Loads everything and adds the actions, menus and timers, before the first request.
+fn startTasks(host sinty.AppHost) void {
+    const kept = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    var pending Option<sinty.AppHost> = .Some(kept)
+    app.Edit(fn(&state appState) void capture(&pending) { state.host = replace pending with .None })
+    installIntents(host)
+    addStyle(host)
+    loadConfig()
+    openSettings()
+    loadTasks()
+    if !hasLoadError() { exportCalendar() }
+    startCollab(host)
+    if !hasLoadError() { restoreCollab() }
+    const problem = startOnline()
+    if problem != "" { app.Edit(fn(&state appState) void capture(problem) { state.loadError = text.Copy(problem) }) }
+    exportTasksBus(host)
+    addMenus(host)
+    addAppCommands(host)
+    addAccels(host)
+    OnStoreChanged(fn() void { queueRefreshIfOpen() })
+    OnStoreChanged(fn() void { rescheduleReminders() })
+    const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), 60, fn() bool {
+        checkReminders()
+        true
+    })
+    app.Edit(fn(&state appState) void capture(id) { state.tickSource = id })
+    rescheduleReminders()
+    checkReminders()
+}
+
+fn queueRefreshIfOpen() void {
+    if openTasksWindow().IsSome() { queueRefresh() }
+}
+
+/// Stops the timer, writes everything and drops the timeouts.
+fn endTasks() void {
+    const now = nowSeconds()
+    if focusTimer().Running() { editTimer(fn(&timer tasks.FocusTimer) void capture(now) { discard timer.Stop(now) }) }
+    flush()
+    saveCollab()
+    saveConfig()
+    const tick = app.Edit(fn(&state appState) u32 { replace state.tickSource with 0 })
+    if tick != 0 { discard sit.RemoveSource(tick) }
+    stopReminderTimer()
+    closeTasksBus()
+    app.Edit(fn(&state appState) void { state.host = .None })
+}
+
+/// Reads the command line: --new-task and --background, or files to import.
+fn tasksCommandLine(arguments texts.List, directory String) Option<sinty.StartupRequest> {
+    const begun = app.Edit(fn(&state appState) bool { replace state.begun with true })
+    if arguments.Contains("--background") {
+        if begun || !backgroundEnabled() return .None
+        app.Edit(fn(&state appState) void { state.hidden = true })
+        return .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+    if arguments.Contains("--new-task") {
+        app.Edit(fn(&state appState) void { state.newTask = true })
+        return .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+    sinty.CommandLineRequest(arguments, directory)
+}
+
+fn savedFocus() sinty.Variant {
+    const timer = focusTimer()
+    var saved = sinty.NewVariantBuilder("(isbiixxxi)")
+    saved.Add(sinty.VariantInt32(tasks.FocusPhaseValue(timer.Phase)))
+    saved.Add(sinty.VariantText(timer.TaskUid))
+    saved.Add(sinty.VariantBool(timer.Paused))
+    saved.Add(sinty.VariantInt32(timer.FocusLength))
+    saved.Add(sinty.VariantInt32(timer.BreakLength))
+    saved.Add(sinty.VariantInt64(timer.PhaseStart))
+    saved.Add(sinty.VariantInt64(timer.PausedAt))
+    saved.Add(sinty.VariantInt64(timer.PausedTotal))
+    saved.Add(sinty.VariantInt32(timer.Length))
+    saved.End()
+}
+
+fn restoreFocus(saved sinty.Variant) void {
+    if !saved.Is("(isbiixxxi)") return
+    editTimer(fn(&timer tasks.FocusTimer) void capture(saved) {
+        timer.Phase = tasks.FocusPhaseOf(saved.At(0).Int32())
+        timer.TaskUid = saved.At(1).Text()
+        timer.Paused = saved.At(2).Bool()
+        timer.FocusLength = saved.At(3).Int32()
+        timer.BreakLength = saved.At(4).Int32()
+        timer.PhaseStart = saved.At(5).Int64()
+        timer.PausedAt = saved.At(6).Int64()
+        timer.PausedTotal = saved.At(7).Int64()
+        timer.Length = saved.At(8).Int32()
+    })
+    if focusTimer().Running() { ensureFocusTick() }
+    focusChanged()
+}

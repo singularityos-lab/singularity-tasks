@@ -1,0 +1,222 @@
+package taskswidget
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import tasks
+import texts
+
+fn sizes() col.Vec<sinty.WidgetSize> {
+    var list = col.NewVec<sinty.WidgetSize>()
+    list.Push(sinty.NewWidgetSize(2, 2))
+    list.Push(sinty.NewWidgetSize(2, 3))
+    list
+}
+
+/// Offers the widget with the tasks due today.
+fn NewTodayProvider() sinty.OverviewWidgetProvider {
+    sinty.NewOverviewWidgetProvider(
+        "tasks.today",
+        "dev.sinty.tasks",
+        tasks.Tr("Today's Tasks"),
+        "dev.sinty.tasks",
+        sizes(),
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            discard config
+            NewTodayInstance(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        }
+    )
+}
+
+struct todayView {
+    box sit.Box
+    list sit.Box
+    count sit.Label
+    rows i32
+}
+
+struct todayState {
+    day i32
+    mirror Option<OnlineMirror>
+    watch Option<sinty.FileWatch>
+}
+
+fn stopWatch(watch Option<sinty.FileWatch>) void {
+    match watch {
+        Some(held): held.Stop()
+        None: {}
+    }
+}
+
+fn stopMirror(mirror Option<OnlineMirror>) void {
+    match mirror {
+        Some(held): held.Stop()
+        None: {}
+    }
+}
+
+@threadlocal
+var instances col.Map<todayState> = col.NewMap<todayState>()
+
+fn matters(event sinty.FileEvent) bool {
+    match event {
+        ChangesDone: true
+        Created: true
+        Deleted: true
+        Renamed: true
+        MovedIn: true
+        _: false
+    }
+}
+
+fn shownDay(key String) i32 {
+    instances.With(fn(all col.Map<todayState>) i32 capture(key) {
+        var day = 0
+        discard all.Visit(key, fn(state todayState) void capture(&day) { day = state.day })
+        day
+    })
+}
+
+fn todayEntry() sit.Entry {
+    const entry = sit.NewEntry()
+    entry.SetPlaceholderText(tasks.Tr("Add a task for today"))
+    entry.SetIconFromIconName(.Primary, "list-add-symbolic")
+    entry.AddCssClass("overview-tasks-entry")
+    discard entry.OnActivate(fn() void capture(entry) {
+        const typed = texts.Trim(entry.GetText())
+        if typed == "" return
+        entry.SetText("")
+        CallApp("add-task-today", .Some(sinty.VariantText(typed)), fn() void {})
+    })
+    entry
+}
+
+/// Creates the widget: the tasks due today, their count and an entry that adds one.
+fn NewTodayInstance(size sinty.WidgetSize) sit.WidgetRef {
+    EnsureRowsCss()
+    const box = sit.NewBox(.Vertical, 6)
+    box.AddCssClass("overview-tasks")
+    box.SetHexpand(true)
+    box.SetVexpand(true)
+
+    const header = sit.NewBox(.Horizontal, 6)
+    const title = sit.NewLabel(tasks.Tr("Today"))
+    title.AddCssClass("heading")
+    title.SetXalign(0.0)
+    title.SetHexpand(true)
+    header.Append(title)
+    const count = sit.NewLabel("")
+    count.AddCssClass("overview-tasks-count")
+    header.Append(count)
+    box.Append(header)
+
+    const list = sit.NewBox(.Vertical, 0)
+    list.SetVexpand(true)
+    box.Append(list)
+    box.Append(todayEntry())
+
+    const shown = todayView { box = box list = list count = count rows = if size.H >= 3 { 7 } else { 4 } }
+    follow(shown)
+    box.AsWidget()
+}
+
+fn follow(shown todayView) void {
+    const key = sinty.WidgetKey(shown.box)
+    const file = tasks.DefaultStoragePath()
+    discard gio.MkdirWithParents(gio.PathDirname(file), 448)
+    const watch = sinty.WatchPath(file, false, fn(name String, other String, event sinty.FileEvent) void capture(shown) {
+        discard name
+        discard other
+        if matters(event) { reload(shown) }
+    })
+    if watch.IsNone() { warnWidget("the saved tasks cannot be followed") }
+    instances.Edit(fn(&all col.Map<todayState>) void capture(key, watch) {
+        all.Set(key, todayState { day = 0 mirror = .None watch = watch })
+    })
+    const mirror = NewOnlineMirror(key, fn() void capture(shown) { reload(shown) })
+    instances.Edit(fn(&all col.Map<todayState>) void capture(key, mirror) {
+        discard all.Edit(key, fn(&state todayState) void capture(mirror) { state.mirror = .Some(OnlineMirror { key = text.Copy(mirror.key) }) })
+    })
+    const ticking = text.Copy(key)
+    const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), 60, fn() bool capture(shown, $ticking) {
+        if tasks.NowLocal().DateKey() != shownDay(ticking) { reload(shown) }
+        true
+    })
+    reload(shown)
+    const gone = text.Copy(key)
+    discard shown.box.OnDestroy(fn() void capture(tick, $gone) {
+        discard sit.RemoveSource(tick)
+        const taken = instances.Edit(fn(&all col.Map<todayState>) Option<todayState> capture(gone) { all.Remove(gone) })
+        const state = taken else { return }
+        stopWatch(state.watch)
+        stopMirror(state.mirror)
+    })
+}
+
+fn savedTasks() tasks.TaskStore {
+    const read = gio.FileGetContents(tasks.DefaultStoragePath()) else { return tasks.NewTaskStore() }
+    const data = read.Text() else { return tasks.NewTaskStore() }
+    match tasks.DeserializeStore(data) {
+        Ok(store): store
+        Err(_): tasks.NewTaskStore()
+    }
+}
+
+fn fillOnline(key String, &store tasks.TaskStore) void {
+    const known = instances.With(fn(all col.Map<todayState>) bool capture(key) {
+        var there = false
+        discard all.Visit(key, fn(state todayState) void capture(&there) { there = state.mirror.IsSome() })
+        there
+    })
+    if known { OnlineMirror { key = text.Copy(key) }.Fill(&store) }
+}
+
+fn reload(shown todayView) void {
+    if !shown.box.IsAlive() return
+    const key = sinty.WidgetKey(shown.box)
+    const now = tasks.NowLocal()
+    instances.Edit(fn(&all col.Map<todayState>) void capture(key, now) {
+        discard all.Edit(key, fn(&state todayState) void capture(now) { state.day = now.DateKey() })
+    })
+    var store = savedTasks()
+    fillOnline(key, &store)
+    sinty.ClearBox(shown.list)
+    const due = store.Today(now)
+    shown.count.SetLabel(if due.Len() > 0 { format.I32(due.Len()) } else { "" })
+    if due.Len() == 0 {
+        const empty = sit.NewLabel(tasks.Tr("Nothing due today"))
+        empty.AddCssClass("dim-label")
+        empty.SetVexpand(true)
+        empty.SetValign(.Center)
+        shown.list.Append(empty)
+        return
+    }
+    var index = 0
+    while index < due.Len() && index < shown.rows {
+        shown.list.Append(TaskRow(col.At(due, index), now))
+        index += 1
+    }
+    const rest = due.Len() - index
+    if rest > 0 {
+        shown.list.Append(moreButton(i18n.Fill1(tasks.TrN("%d more task", "%d more tasks", rest), format.I32(rest))))
+    }
+}
+
+fn moreButton(label String) sit.Button {
+    const more = sit.NewButtonWithLabel(label)
+    more.SetHasFrame(false)
+    more.SetHalign(.Start)
+    more.AddCssClass("caption")
+    discard more.OnClicked(fn() void { CallApp("show-today", .None, fn() void {}) })
+    more
+}

@@ -1,0 +1,311 @@
+package tasks
+
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio
+import std.format
+import std.text
+import texts
+
+/// How often a task repeats.
+enum RepeatFrequency {
+    None
+    Daily
+    Weekly
+    Monthly
+    Yearly
+}
+
+/// Returns the name of a frequency in a repeat rule.
+fn FrequencyRule(frequency RepeatFrequency) String {
+    match frequency {
+        None: ""
+        Daily: "DAILY"
+        Weekly: "WEEKLY"
+        Monthly: "MONTHLY"
+        Yearly: "YEARLY"
+    }
+}
+
+/// Reads the frequency of a repeat rule.
+fn ParseFrequency(value String) RepeatFrequency {
+    const name = asciiUpper(value)
+    if name == "DAILY" return .Daily
+    if name == "WEEKLY" return .Weekly
+    if name == "MONTHLY" return .Monthly
+    if name == "YEARLY" return .Yearly
+    .None
+}
+
+fn asciiUpper(value String) String {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var builder = text.NewBuilder()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code >= 97 && code <= 122 {
+            if at > start { discard builder.Write(texts.Slice(value, start, at)) }
+            discard builder.Write(texts.Slice(letters, code - 97, code - 96))
+            start = at + 1
+        }
+        at += 1
+    }
+    if size > start { discard builder.Write(texts.Slice(value, start, size)) }
+    const upper = builder.Finish() else { return text.Copy(value) }
+    upper
+}
+
+fn dayCode(day i32) String {
+    const at = u64.From((day - 1) * 2) else { return "" }
+    texts.Slice("MOTUWETHFRSASU", at, at + 2)
+}
+
+/// Reads the number at the start of a text as C atoi does.
+fn leadingInt(value String) i32 {
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size && (texts.ByteAt(value, at) == 32 || (texts.ByteAt(value, at) >= 9 && texts.ByteAt(value, at) <= 13)) { at += 1 }
+    var negative = false
+    if at < size && (texts.ByteAt(value, at) == 45 || texts.ByteAt(value, at) == 43) {
+        negative = texts.ByteAt(value, at) == 45
+        at += 1
+    }
+    var result i64 = 0
+    while at < size && result < 2147483648 {
+        const code = texts.ByteAt(value, at)
+        if code < 48 || code > 57 break
+        const digit = i64.From(code - 48) else { 0 }
+        result = result * 10 + digit
+        at += 1
+    }
+    if negative { result = 0 - result }
+    const whole = i32.From(result) else { return 0 }
+    whole
+}
+
+/// How a task repeats, as an iCalendar rule.
+struct RepeatRule {
+    Frequency RepeatFrequency
+    Interval i32
+    Days col.Vec<i32>
+    Count i32
+    Until String
+    Other col.Vec<String>
+
+    /// Writes the rule.
+    fn ToText(self) String {
+        if self.Frequency == .None return ""
+        var rule = "FREQ=" + FrequencyRule(self.Frequency)
+        if self.Interval > 1 { rule = rule + ";INTERVAL=" + format.I64(i64.From(self.Interval)) }
+        if self.Days.Len() > 0 {
+            var codes = texts.NewList()
+            self.Days.Each(fn(index i32, day i32) void capture(&codes) {
+                discard index
+                codes.Append(dayCode(day))
+            })
+            rule = rule + ";BYDAY=" + texts.Join(codes, ",")
+        }
+        if self.Other.Len() > 0 { rule = rule + ";" + joinTexts(self.Other, ";") }
+        if self.Count > 0 { rule = rule + ";COUNT=" + format.I64(i64.From(self.Count)) }
+        if self.Until != "" { rule = rule + ";UNTIL=" + self.Until }
+        rule
+    }
+
+    /// Tells whether the rule is every day from Monday to Friday.
+    fn IsWeekdays(self) bool {
+        self.Frequency == .Weekly && self.Interval == 1 && self.Days.Len() == 5 &&
+            col.IntAt(self.Days, 0) == 1 && col.IntAt(self.Days, 4) == 5
+    }
+
+    /// Returns the last moment the rule reaches.
+    fn UntilTime(self) Option<Moment> {
+        if text.ByteLen(self.Until) < 8 return .None
+        const read = ParseICalDateTime(ICalProperty { Name = "" Params = col.NewMap<String>() Value = text.Copy(self.Until) Raw = "" })
+        const until = read.At else { return .None }
+        if read.WithTime return .Some(until)
+        const day = until.Local().GetYmd()
+        CheckedMoment(day.Year, day.Month, day.Day, 23, 59, 59)
+    }
+
+    /// Returns the occurrence after a due date.
+    fn NextAfter(self, due Moment) Option<Moment> {
+        if self.Count == 1 return .None
+        const from = due.Local()
+        const following = match self.Frequency {
+            Daily: from.AddDays(self.Interval)
+            Weekly: self.nextWeekly(due)
+            Monthly: from.AddMonths(self.Interval)
+            Yearly: from.AddYears(self.Interval)
+            None: { return .None }
+        }
+        const time = following else { return .None }
+        const next = MomentOf(time)
+        const limit = self.UntilTime() else { return .Some(next) }
+        if next.Compare(limit) > 0 return .None
+        .Some(next)
+    }
+
+    fn nextWeekly(self, due Moment) Option<gio.DateTime> {
+        const from = due.Local()
+        if self.Days.Len() == 0 return from.AddWeeks(self.Interval)
+        const today = from.GetDayOfWeek()
+        var later = 0
+        self.Days.Each(fn(index i32, day i32) void capture(&later, today) {
+            discard index
+            if later == 0 && day > today { later = day }
+        })
+        if later > 0 return from.AddDays(later - today)
+        const monday = from.AddDays(1 - today) else { return .None }
+        const week = monday.AddWeeks(self.Interval) else { return .None }
+        week.AddDays(col.IntAt(self.Days, 0) - 1)
+    }
+
+    /// Returns the rule left after one occurrence.
+    fn Advanced(self) RepeatRule {
+        const same = ParseRepeatRule(self.ToText()) else { return newRepeatRule() }
+        var rule = same
+        if rule.Count > 1 { rule.Count -= 1 }
+        rule
+    }
+
+    fn dayNames(self) String {
+        var names = texts.NewList()
+        self.Days.Each(fn(index i32, day i32) void capture(&names) {
+            discard index
+            names.Append(RepeatDayName(day))
+        })
+        const count = names.Len()
+        if count == 1 return names.At(0)
+        var head = texts.NewList()
+        var index = 0
+        while index < count - 1 {
+            head.Append(names.At(index))
+            index += 1
+        }
+        i18n.Fill2(Tr("%s and %s"), texts.Join(head, ", "), names.At(count - 1))
+    }
+
+    /// Describes the rule for people.
+    fn Describe(self) String {
+        var words = ""
+        if self.IsWeekdays() {
+            words = Tr("Every weekday")
+        } else {
+            const every = self.Interval
+            words = match self.Frequency {
+                Daily: if every == 1 { Tr("Every day") } else { countedText(TrN("Every %d day", "Every %d days", every), every) }
+                Weekly: if every == 1 { Tr("Every week") } else { countedText(TrN("Every %d week", "Every %d weeks", every), every) }
+                Monthly: if every == 1 { Tr("Every month") } else { countedText(TrN("Every %d month", "Every %d months", every), every) }
+                Yearly: if every == 1 { Tr("Every year") } else { countedText(TrN("Every %d year", "Every %d years", every), every) }
+                None: { return "" }
+            }
+            if self.Frequency == .Weekly && self.Days.Len() > 0 { words = i18n.Fill2(Tr("%s on %s"), words, self.dayNames()) }
+        }
+        if self.Count > 0 {
+            words = i18n.Fill2(Tr("%s, %s"), words, countedText(TrN("%d time left", "%d times left", self.Count), self.Count))
+        }
+        const limit = self.UntilTime() else { return words }
+        i18n.Fill2(Tr("%s, until %s"), words, limit.Format("%-d %b %Y"))
+    }
+}
+
+fn countedText(template String, count i32) String { i18n.Fill1(template, format.I64(i64.From(count))) }
+
+/// Names a day of the week, Monday being 1.
+fn RepeatDayName(day i32) String { LocalMoment(2024, 1, 1, 12, 0).AddDays(day - 1).Format("%A") }
+
+fn newRepeatRule() RepeatRule {
+    RepeatRule {
+        Frequency = .None
+        Interval = 1
+        Days = col.NewVec<i32>()
+        Count = -1
+        Until = ""
+        Other = col.NewVec<String>()
+    }
+}
+
+/// Creates a rule with a frequency.
+fn NewRepeatRule(frequency RepeatFrequency) RepeatRule {
+    var rule = newRepeatRule()
+    rule.Frequency = frequency
+    rule
+}
+
+fn parseRuleDays(value String) Option<col.Vec<i32>> {
+    var days = col.NewVec<i32>()
+    const codes = texts.Split(value, 44)
+    var index = 0
+    while index < codes.Len() {
+        const code = asciiUpper(codes.At(index))
+        index += 1
+        var day = 0
+        var candidate = 1
+        while candidate <= 7 {
+            if dayCode(candidate) == code { day = candidate }
+            candidate += 1
+        }
+        if day == 0 return .None
+        if !col.HasInt(days, day) { days.Push(day) }
+    }
+    if days.Len() == 0 return .None
+    days.Sort(fn(left i32, right i32) i32 { left - right })
+    .Some(days)
+}
+
+/// Reads a repeat rule, or nothing when it cannot be understood.
+fn ParseRepeatRule(value String) Option<RepeatRule> {
+    var rest = texts.Trim(value)
+    if text.StartsWith(asciiUpper(rest), "RRULE:") { rest = texts.Slice(rest, 6, text.ByteLen(rest)) }
+    if rest == "" return .None
+    var rule = newRepeatRule()
+    const parts = texts.Split(rest, 59)
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" continue
+        const equals = text.Find(part, "=") else { return .None }
+        if equals == 0 return .None
+        const key = asciiUpper(texts.Slice(part, 0, equals))
+        const content = texts.Slice(part, equals + 1, text.ByteLen(part))
+        if key == "FREQ" {
+            rule.Frequency = ParseFrequency(content)
+            if rule.Frequency == .None return .None
+            continue
+        }
+        if key == "INTERVAL" {
+            rule.Interval = leadingInt(content)
+            if rule.Interval < 1 return .None
+            continue
+        }
+        if key == "COUNT" {
+            rule.Count = leadingInt(content)
+            if rule.Count < 1 return .None
+            continue
+        }
+        if key == "UNTIL" {
+            rule.Until = content
+            continue
+        }
+        if key == "BYDAY" {
+            const days = parseRuleDays(content) else {
+                rule.Other.Push($part)
+                continue
+            }
+            rule.Days = days
+            continue
+        }
+        rule.Other.Push($part)
+    }
+    if rule.Frequency == .None return .None
+    .Some(rule)
+}
+
+/// Describes a repeat rule, or returns it as it is when it cannot be understood.
+fn DescribeRepeat(rrule String) String {
+    const rule = ParseRepeatRule(rrule) else { return text.Copy(rrule) }
+    rule.Describe()
+}

@@ -1,0 +1,664 @@
+package tasks
+
+import sinty.collections as col
+import sit.gio
+import std.format
+import std.text
+import texts
+
+/// A line of an iCalendar file.
+struct ICalProperty {
+    Name String
+    Params col.Map<String>
+    Value String
+    Raw String
+
+    /// Returns a parameter, or empty.
+    fn Param(self, key String) String {
+        var found = ""
+        discard self.Params.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+        found
+    }
+}
+
+/// A task read from a file with the list it names.
+struct ImportedTask implements col.Cloner<ImportedTask> {
+    Task Todo
+    ListName String
+
+    fn Clone(self) ImportedTask { ImportedTask { Task = self.Task.Clone() ListName = text.Copy(self.ListName) } }
+}
+
+/// What a file holds.
+struct ImportedCalendar {
+    Items col.Vec<ImportedTask>
+    Name String
+}
+
+/// A date read from a file; WithTime tells whether it had an hour.
+struct ICalDateTime {
+    At Option<Moment>
+    WithTime bool
+}
+
+/// The property that keeps the name of the list of a task.
+fn ICalListProperty() String { "X-SINGULARITY-LIST" }
+
+fn foldOctets() u64 { 75 }
+
+fn finished(&builder text.Builder) String {
+    const joined = builder.Finish() else { return "" }
+    joined
+}
+
+/// Escapes a text value.
+fn ICalEscape(value String) String {
+    var builder = text.NewBuilder()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 92 || code == 59 || code == 44 || code == 10 || code == 13 {
+            discard builder.Write(texts.Slice(value, start, at))
+            if code == 92 { discard builder.Write("\\\\") }
+            if code == 59 { discard builder.Write("\\;") }
+            if code == 44 { discard builder.Write("\\,") }
+            if code == 10 { discard builder.Write("\\n") }
+            start = at + 1
+        }
+        at += 1
+    }
+    discard builder.Write(texts.Slice(value, start, size))
+    finished(&builder)
+}
+
+/// Reads an escaped text value.
+fn ICalUnescape(value String) String {
+    var builder = text.NewBuilder()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var at u64 = 0
+    while at < size {
+        if texts.ByteAt(value, at) != 92 {
+            at += 1
+            continue
+        }
+        discard builder.Write(texts.Slice(value, start, at))
+        if at + 1 >= size {
+            discard builder.Write("\\")
+            return finished(&builder)
+        }
+        const next = texts.ByteAt(value, at + 1)
+        if next == 110 || next == 78 {
+            discard builder.Write("\n")
+            start = at + 2
+        } else {
+            start = at + 1
+        }
+        at += 2
+    }
+    if start < size { discard builder.Write(texts.Slice(value, start, size)) }
+    finished(&builder)
+}
+
+/// Splits a list of escaped values.
+fn ICalSplitList(value String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 92 {
+            at += 2
+            continue
+        }
+        if code == 44 {
+            result.Push(ICalUnescape(texts.Slice(value, start, at)))
+            start = at + 1
+        }
+        at += 1
+    }
+    result.Push(ICalUnescape(if start < size { texts.Slice(value, start, size) } else { "" }))
+    result
+}
+
+/// Breaks a line so that no part is longer than the format allows.
+fn ICalFold(line String) String {
+    const size = text.ByteLen(line)
+    if size <= foldOctets() return line + "\r\n"
+    var builder = text.NewBuilder()
+    var start u64 = 0
+    var limit = foldOctets()
+    while start < size {
+        var end = start + limit
+        if end >= size {
+            end = size
+        } else {
+            while end > start && texts.ByteAt(line, end) >= 128 && texts.ByteAt(line, end) < 192 { end -= 1 }
+        }
+        if start > 0 { discard builder.Write(" ") }
+        discard builder.Write(texts.Slice(line, start, end))
+        discard builder.Write("\r\n")
+        start = end
+        limit = foldOctets() - 1
+    }
+    finished(&builder)
+}
+
+/// Joins the broken lines of a file.
+fn ICalUnfold(content String) col.Vec<String> {
+    var result = col.NewVec<String>()
+    const lines = texts.Split(texts.Replace(texts.Replace(content, "\r\n", "\n"), "\r", "\n"), 10)
+    var index = 0
+    while index < lines.Len() {
+        const raw = lines.At(index)
+        index += 1
+        if (text.StartsWith(raw, " ") || text.StartsWith(raw, "\t")) && result.Len() > 0 {
+            const more = texts.Slice(raw, 1, text.ByteLen(raw))
+            result.Edit(result.Len() - 1, fn(&line String) void capture(more) { line = text.Copy(line) + more })
+            continue
+        }
+        if raw != "" { result.Push($raw) }
+    }
+    result
+}
+
+/// Reads one line.
+fn ParseICalLine(line String) ICalProperty {
+    const size = text.ByteLen(line)
+    var quoted = false
+    var colon = size
+    var at u64 = 0
+    var parts = col.NewVec<String>()
+    var start u64 = 0
+    while at < size {
+        const code = texts.ByteAt(line, at)
+        if code == 34 { quoted = !quoted }
+        if code == 58 && !quoted {
+            colon = at
+            break
+        }
+        if code == 59 && !quoted {
+            parts.Push(texts.Slice(line, start, at))
+            start = at + 1
+        }
+        at += 1
+    }
+    parts.Push(texts.Slice(line, start, colon))
+    var params = col.NewMap<String>()
+    var index = 1
+    while index < parts.Len() {
+        const part = col.TextAt(parts, index)
+        index += 1
+        const equals = text.Find(part, "=") else { continue }
+        var value = texts.Slice(part, equals + 1, text.ByteLen(part))
+        if text.ByteLen(value) >= 2 && text.StartsWith(value, "\"") && text.EndsWith(value, "\"") {
+            value = texts.Slice(value, 1, text.ByteLen(value) - 1)
+        }
+        params.Set(asciiUpper(texts.Slice(part, 0, equals)), $value)
+    }
+    ICalProperty {
+        Name = asciiUpper(col.TextAt(parts, 0))
+        Params = params
+        Value = if colon < size { texts.Slice(line, colon + 1, size) } else { "" }
+        Raw = text.Copy(line)
+    }
+}
+
+/// Writes a moment in UTC.
+fn ICalUtc(moment Moment) String {
+    const time = gio.NewDateTimeFromUnixUtcUsec(moment.Usec) else { return "" }
+    const written = time.Format("%Y%m%dT%H%M%SZ") else { return "" }
+    written
+}
+
+fn digitsAt(value String, from u64, until u64) i32 { leadingInt(texts.Slice(value, from, until)) }
+
+/// Reads a date, with its hour and zone when it has them.
+fn ParseICalDateTime(property ICalProperty) ICalDateTime {
+    const none = ICalDateTime { At = .None WithTime = false }
+    const value = texts.Trim(property.Value)
+    const size = text.ByteLen(value)
+    if size < 8 return none
+    const year = digitsAt(value, 0, 4)
+    const month = digitsAt(value, 4, 6)
+    const day = digitsAt(value, 6, 8)
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > 31 return none
+    if size == 8 || asciiUpper(property.Param("VALUE")) == "DATE" {
+        return ICalDateTime { At = CheckedMoment(year, month, day, 0, 0, 0) WithTime = false }
+    }
+    if size < 15 || texts.ByteAt(value, 8) != 84 return none
+    const hour = digitsAt(value, 9, 11)
+    const minute = digitsAt(value, 11, 13)
+    const second = digitsAt(value, 13, 15)
+    if text.EndsWith(value, "Z") {
+        const utc = UtcMoment(year, month, day, hour, minute, second) else { return ICalDateTime { At = .None WithTime = true } }
+        return ICalDateTime { At = .Some(Moment { Usec = utc.Usec Zone = .Local Offset = 0 }) WithTime = true }
+    }
+    const zoneId = property.Param("TZID")
+    if zoneId != "" {
+        match gio.NewTimeZoneIdentifier(.Some(zoneId)) {
+            Some(zone): {
+                const time = gio.NewDateTime(zone, year, month, day, hour, minute, f64.From(second)) else {
+                    return ICalDateTime { At = .None WithTime = true }
+                }
+                return ICalDateTime { At = .Some(MomentOf(time)) WithTime = true }
+            }
+            None: {}
+        }
+    }
+    ICalDateTime { At = CheckedMoment(year, month, day, hour, minute, second) WithTime = true }
+}
+
+/// Reads a duration in seconds, or nothing when it is not one.
+fn ParseICalDuration(value String) Option<i64> {
+    var spelled = asciiUpper(texts.Trim(value))
+    var sign i64 = 1
+    if text.StartsWith(spelled, "-") { sign = -1 }
+    if text.StartsWith(spelled, "-") || text.StartsWith(spelled, "+") { spelled = texts.Slice(spelled, 1, text.ByteLen(spelled)) }
+    if !text.StartsWith(spelled, "P") return .None
+    var inTime = false
+    var number i64 = 0
+    var haveNumber = false
+    var seconds i64 = 0
+    var at u64 = 1
+    while at < text.ByteLen(spelled) {
+        const code = texts.ByteAt(spelled, at)
+        at += 1
+        if code >= 48 && code <= 57 {
+            const digit = i64.From(code - 48) else { 0 }
+            number = number * 10 + digit
+            haveNumber = true
+            continue
+        }
+        if code == 84 {
+            inTime = true
+            continue
+        }
+        if !haveNumber return .None
+        const unit = durationUnit(code, inTime)
+        if unit == 0 return .None
+        seconds += number * unit
+        number = 0
+        haveNumber = false
+    }
+    if haveNumber return .None
+    .Some(seconds * sign)
+}
+
+fn durationUnit(code u64, inTime bool) i64 {
+    if code == 87 return 604800
+    if code == 68 return 86400
+    if !inTime return 0
+    if code == 72 return 3600
+    if code == 77 return 60
+    if code == 83 return 1
+    0
+}
+
+/// Writes how long before a due date a reminder comes.
+fn ICalDurationBefore(minutes i32) String {
+    const amount = i64.From(minutes)
+    if minutes == 0 return "PT0S"
+    if minutes % 1440 == 0 return "-P" + format.I64(amount / 1440) + "D"
+    if minutes % 60 == 0 return "-PT" + format.I64(amount / 60) + "H"
+    "-PT" + format.I64(amount) + "M"
+}
+
+fn applyTrigger(&item Todo, trigger ICalProperty) void {
+    const value = texts.Trim(trigger.Value)
+    const dated = text.ByteLen(value) >= 15 && texts.ByteAt(value, 8) == 84 && texts.ByteAt(value, 0) >= 48 && texts.ByteAt(value, 0) <= 57
+    if dated || asciiUpper(trigger.Param("VALUE")) == "DATE-TIME" {
+        item.ReminderAt = ParseICalDateTime(trigger).At
+        return
+    }
+    const seconds = ParseICalDuration(value) else { return }
+    if seconds <= 0 {
+        const whole i64 = -seconds / 60
+        const minutes = i32.From(whole) else { return }
+        item.ReminderMinutes = minutes
+        return
+    }
+    const due = item.Due else { return }
+    item.ReminderAt = .Some(due.AddSeconds(seconds))
+}
+
+fn importedPriority(value i32) Priority {
+    if value <= 0 return .None
+    if value <= 4 return .High
+    if value == 5 return .Medium
+    .Low
+}
+
+struct taskReader {
+    item Todo
+    listName String
+    percentDone bool
+    trigger Option<ICalProperty>
+
+    fn read(&self, $property ICalProperty) void {
+        const name = text.Copy(property.Name)
+        const value = text.Copy(property.Value)
+        if name == "UID" {
+            self.item.Uid = texts.Trim(value)
+            return
+        }
+        if name == "SUMMARY" {
+            self.item.Title = ICalUnescape(value)
+            return
+        }
+        if name == "DESCRIPTION" {
+            self.item.Notes = ICalUnescape(value)
+            return
+        }
+        if name == "DUE" {
+            const due = ParseICalDateTime(property)
+            self.item.Due = due.At
+            self.item.DueHasTime = due.WithTime
+            return
+        }
+        if name == "PRIORITY" {
+            self.item.Priority = importedPriority(leadingInt(value))
+            return
+        }
+        if name == "CATEGORIES" {
+            self.readTags(value)
+            return
+        }
+        if name == "STATUS" {
+            self.item.Completed = asciiUpper(texts.Trim(value)) == "COMPLETED"
+            return
+        }
+        if name == "COMPLETED" {
+            self.item.CompletedAt = ParseICalDateTime(property).At
+            return
+        }
+        if name == "PERCENT-COMPLETE" {
+            self.percentDone = leadingInt(value) >= 100
+            return
+        }
+        if name == "CREATED" {
+            const created = ParseICalDateTime(property).At else { return }
+            self.item.Created = created
+            return
+        }
+        if name == "LAST-MODIFIED" {
+            const modified = ParseICalDateTime(property).At else { return }
+            self.item.Modified = modified
+            return
+        }
+        if name == "DTSTAMP" return
+        if name == "RELATED-TO" {
+            const kind = asciiUpper(property.Param("RELTYPE"))
+            if kind == "" || kind == "PARENT" {
+                self.item.ParentUid = texts.Trim(value)
+                return
+            }
+        }
+        if name == "RRULE" {
+            self.item.Rrule = texts.Trim(value)
+            return
+        }
+        if name == ICalListProperty() {
+            self.listName = texts.Trim(ICalUnescape(value))
+            return
+        }
+        self.item.Extra.Push(text.Copy(property.Raw))
+    }
+
+    fn readTags(&self, value String) void {
+        const tags = ICalSplitList(value)
+        var index = 0
+        while index < tags.Len() {
+            const tag = texts.Trim(col.TextAt(tags, index))
+            index += 1
+            if tag != "" && !col.HasText(self.item.Tags, tag) { self.item.Tags.Push($tag) }
+        }
+    }
+}
+
+fn finishReader($reader taskReader) ImportedTask {
+    const taskReader { item as read listName as listName percentDone as percentDone trigger as trigger } = reader
+    discard trigger
+    var item = $read
+    if item.Uid == "" { item.Uid = gio.UuidStringRandom() }
+    if percentDone { item.Completed = true }
+    ImportedTask { Task = item ListName = listName }
+}
+
+/// Reads the tasks of an iCalendar file.
+fn ParseICal(content String) ImportedCalendar {
+    var result = ImportedCalendar { Items = col.NewVec<ImportedTask>() Name = "" }
+    var stack = col.NewVec<String>()
+    var current Option<taskReader> = .None
+    var inAlarm = false
+    const lines = ICalUnfold(content)
+    var index = 0
+    while index < lines.Len() {
+        const property = ParseICalLine(col.TextAt(lines, index))
+        index += 1
+        const taken = replace current with .None
+        if property.Name == "BEGIN" {
+            const component = asciiUpper(texts.Trim(property.Value))
+            stack.Push(text.Copy(component))
+            match taken {
+                Some(open): {
+                    var reader = $open
+                    if component == "VALARM" {
+                        inAlarm = true
+                        reader.trigger = .None
+                    }
+                    current = .Some(reader)
+                }
+                None: {
+                    if component == "VTODO" {
+                        current = .Some(taskReader { item = NewTaskWith("") listName = "" percentDone = false trigger = .None })
+                    }
+                }
+            }
+            continue
+        }
+        if property.Name == "END" {
+            const component = asciiUpper(texts.Trim(property.Value))
+            if stack.Len() > 0 { discard stack.RemoveAt(stack.Len() - 1) }
+            const open = taken else { continue }
+            var reader = $open
+            if component == "VALARM" && inAlarm {
+                inAlarm = false
+                const found = replace reader.trigger with .None
+                match found {
+                    Some(trigger): {
+                        if reader.item.ReminderMinutes < 0 && reader.item.ReminderAt.IsNone() { applyTrigger(&reader.item, trigger) }
+                    }
+                    None: {}
+                }
+                current = .Some(reader)
+                continue
+            }
+            if component == "VTODO" {
+                result.Items.Push(finishReader($reader))
+                continue
+            }
+            current = .Some(reader)
+            continue
+        }
+        const open = taken else {
+            if property.Name == "X-WR-CALNAME" && stack.Len() == 1 { result.Name = texts.Trim(ICalUnescape(property.Value)) }
+            continue
+        }
+        var reader = $open
+        if inAlarm {
+            if property.Name == "TRIGGER" { reader.trigger = .Some(property) }
+            current = .Some(reader)
+            continue
+        }
+        if stack.Len() > 0 && col.TextAt(stack, stack.Len() - 1) == "VTODO" { reader.read($property) }
+        current = .Some(reader)
+    }
+    result
+}
+
+/// Writes tasks as an iCalendar file; an empty name writes none.
+fn ExportICal(items col.Vec<Todo>, store TaskStore, calendarName String, now Moment) String {
+    var builder = text.NewBuilder()
+    discard builder.Write("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Singularity//Tasks//EN\r\nCALSCALE:GREGORIAN\r\n")
+    if calendarName != "" { discard builder.Write(ICalFold("X-WR-CALNAME:" + ICalEscape(calendarName))) }
+    var index = 0
+    while index < items.Len() {
+        discard builder.Write(ExportICalTask(col.At(items, index), store, now))
+        index += 1
+    }
+    discard builder.Write("END:VCALENDAR\r\n")
+    finished(&builder)
+}
+
+/// Writes one task as an iCalendar component.
+fn ExportICalTask(item Todo, store TaskStore, now Moment) String {
+    var lines = texts.NewList()
+    lines.Append("BEGIN:VTODO\r\n")
+    lines.Append(ICalFold("UID:" + item.Uid))
+    lines.Append("DTSTAMP:" + ICalUtc(now) + "\r\n")
+    lines.Append("CREATED:" + ICalUtc(item.Created) + "\r\n")
+    lines.Append("LAST-MODIFIED:" + ICalUtc(item.Modified) + "\r\n")
+    lines.Append(ICalFold("SUMMARY:" + ICalEscape(item.Title)))
+    if item.Notes != "" { lines.Append(ICalFold("DESCRIPTION:" + ICalEscape(item.Notes))) }
+    match item.Due {
+        Some(due): {
+            if item.DueHasTime {
+                lines.Append("DUE:" + ICalUtc(due) + "\r\n")
+            } else {
+                lines.Append("DUE;VALUE=DATE:" + due.Format("%Y%m%d") + "\r\n")
+            }
+        }
+        None: {}
+    }
+    match item.Priority {
+        High: lines.Append("PRIORITY:1\r\n")
+        Medium: lines.Append("PRIORITY:5\r\n")
+        Low: lines.Append("PRIORITY:9\r\n")
+        None: {}
+    }
+    if item.Tags.Len() > 0 {
+        var escaped = col.NewVec<String>()
+        item.Tags.Each(fn(index i32, tag String) void capture(&escaped) {
+            discard index
+            escaped.Push(ICalEscape(tag))
+        })
+        lines.Append(ICalFold("CATEGORIES:" + joinTexts(escaped, ",")))
+    }
+    if item.Completed {
+        lines.Append("STATUS:COMPLETED\r\nPERCENT-COMPLETE:100\r\n")
+        const completed = match item.CompletedAt {
+            Some(at): at
+            None: item.Modified
+        }
+        lines.Append("COMPLETED:" + ICalUtc(completed) + "\r\n")
+    } else {
+        lines.Append("STATUS:NEEDS-ACTION\r\n")
+    }
+    if item.ParentUid != "" { lines.Append(ICalFold("RELATED-TO;RELTYPE=PARENT:" + item.ParentUid)) }
+    if item.Rrule != "" { lines.Append(ICalFold("RRULE:" + item.Rrule)) }
+    match store.List(item.ListId) {
+        Some(list): lines.Append(ICalFold(ICalListProperty() + ":" + ICalEscape(list.Name)))
+        None: {}
+    }
+    item.Extra.Each(fn(index i32, line String) void capture(&lines) {
+        discard index
+        lines.Append(ICalFold(line))
+    })
+    if item.ReminderAt.IsSome() || (item.ReminderMinutes >= 0 && item.Due.IsSome()) { exportAlarm(&lines, item) }
+    lines.Append("END:VTODO\r\n")
+    texts.Join(lines, "")
+}
+
+fn exportAlarm(&lines texts.List, item Todo) void {
+    lines.Append("BEGIN:VALARM\r\nACTION:DISPLAY\r\n")
+    lines.Append(ICalFold("DESCRIPTION:" + ICalEscape(item.Title)))
+    if item.ReminderAt.IsNone() && item.DueHasTime {
+        lines.Append("TRIGGER;RELATED=END:" + ICalDurationBefore(item.ReminderMinutes) + "\r\n")
+    } else {
+        match item.ReminderTime() {
+            Some(at): lines.Append("TRIGGER;VALUE=DATE-TIME:" + ICalUtc(at) + "\r\n")
+            None: {}
+        }
+    }
+    lines.Append("END:VALARM\r\n")
+}
+
+fn pickName(first String, second String, third String) String {
+    if first != "" return text.Copy(first)
+    if second != "" return text.Copy(second)
+    text.Copy(third)
+}
+
+/// Adds the tasks of a file to the lists they name and returns how many there were.
+fn ImportICal(&store TaskStore, calendar ImportedCalendar, fallbackName String) i32 {
+    var next = 0
+    store.Tasks.Each(fn(index i32, item Todo) void capture(&next) {
+        discard index
+        if item.Position + 1 > next { next = item.Position + 1 }
+    })
+    var byName = col.NewMap<String>()
+    var uids = col.NewMap<bool>()
+    var keys = col.NewVec<u64>()
+    var index = 0
+    while index < calendar.Items.Len() {
+        const imported = col.At(calendar.Items, index)
+        index += 1
+        const name = pickName(imported.ListName, calendar.Name, fallbackName)
+        const folded = gio.Utf8Casefold(name)
+        var listId = ""
+        discard byName.Visit(folded, fn(id String) void capture(&listId) { listId = text.Copy(id) })
+        if listId == "" {
+            listId = match store.ListByName(name) {
+                Some(list): text.Copy(list.Id)
+                None: text.Copy(store.AddList(name).Id)
+            }
+            byName.Set(folded, text.Copy(listId))
+        }
+        var incoming = imported.Task.Clone()
+        incoming.ListId = listId
+        uids.Set(incoming.Uid, true)
+        match store.Find(incoming.Uid) {
+            Some(existing): {
+                incoming.Position = existing.Position
+                store.Remove(existing.Key)
+            }
+            None: {
+                incoming.Position = next
+                next += 1
+            }
+        }
+        keys.Push(incoming.Key)
+        store.Tasks.Push($incoming)
+    }
+    keys.Each(fn(position i32, key u64) void capture(&store, uids) {
+        discard position
+        settleParent(&store, key, uids)
+    })
+    calendar.Items.Len()
+}
+
+fn settleParent(&store TaskStore, key u64, uids col.Map<bool>) void {
+    const item = store.Task(key) else { return }
+    if item.ParentUid == "" return
+    var parentUid = text.Copy(item.ParentUid)
+    var listId = text.Copy(item.ListId)
+    match store.Find(item.ParentUid) {
+        Some(parent): {
+            const elsewhere = !text.Equal(parent.ListId, item.ListId)
+            if parent.Key == key || store.IsAncestor(item, parent) || (elsewhere && !uids.Has(parent.Uid)) {
+                parentUid = ""
+            } else {
+                listId = text.Copy(parent.ListId)
+            }
+        }
+        None: { parentUid = "" }
+    }
+    discard store.Edit(key, fn(&held Todo) void capture(parentUid, listId) {
+        held.ParentUid = text.Copy(parentUid)
+        held.ListId = text.Copy(listId)
+    })
+}

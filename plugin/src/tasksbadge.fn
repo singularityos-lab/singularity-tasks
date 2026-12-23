@@ -1,0 +1,252 @@
+package tasksbadge
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.json as tree
+import std.text
+import tasks
+import texts
+
+struct badgeState {
+    active bool
+    watch Option<sinty.FileWatch>
+    tick u32
+    reload u32
+    day i32
+    count i64
+    connection i32
+    account i32
+    attention i32
+}
+
+@threadlocal
+var badge badgeState = badgeState {
+    active = false watch = .None tick = 0 reload = 0 day = 0 count = -1 connection = 0 account = 0 attention = 0
+}
+
+fn matters(event sinty.FileEvent) bool {
+    match event {
+        ChangesDone: true
+        Created: true
+        Deleted: true
+        Renamed: true
+        MovedIn: true
+        _: false
+    }
+}
+
+/// Starts showing the number of due tasks on the icon of Tasks.
+fn Activate() void {
+    if badge.With(fn(state badgeState) bool { state.active }) return
+    const file = tasks.DefaultStoragePath()
+    discard gio.MkdirWithParents(gio.PathDirname(file), 448)
+    const watch = sinty.WatchPath(file, false, fn(name String, other String, event sinty.FileEvent) void {
+        discard name
+        discard other
+        if matters(event) { queueUpdate() }
+    })
+    if watch.IsNone() { sit.Warning("", "tasks-badge: the saved tasks cannot be followed") }
+    services.StartAccountCollections("tasks")
+    const manager = sinty.AccountsManagerDefault()
+    const connection = services.ConnectCollections("tasks", queueUpdate)
+    const account = manager.OnAccountChanged(fn(account sinty.Account) void {
+        discard account
+        queueUpdate()
+    })
+    const attention = manager.OnNeedsAttention(fn(account sinty.Account, reason String) void {
+        discard account
+        discard reason
+        queueUpdate()
+    })
+    const tick = sit.AddTimeoutSeconds(sit.PriorityDefault(), 60, fn() bool {
+        if tasks.NowLocal().DateKey() != badge.With(fn(state badgeState) i32 { state.day }) { update() }
+        true
+    })
+    badge.Edit(fn(&state badgeState) void capture(watch, connection, account, attention, tick) {
+        state.active = true
+        state.watch = watch
+        state.connection = connection
+        state.account = account
+        state.attention = attention
+        state.tick = tick
+    })
+    update()
+}
+
+fn stopWatch(watch Option<sinty.FileWatch>) void {
+    match watch {
+        Some(held): held.Stop()
+        None: {}
+    }
+}
+
+/// Stops following the tasks and takes the number off the icon.
+fn Deactivate() void {
+    if !badge.With(fn(state badgeState) bool { state.active }) return
+    const tick = badge.With(fn(state badgeState) u32 { state.tick })
+    const reload = badge.With(fn(state badgeState) u32 { state.reload })
+    const connection = badge.With(fn(state badgeState) i32 { state.connection })
+    const account = badge.With(fn(state badgeState) i32 { state.account })
+    const attention = badge.With(fn(state badgeState) i32 { state.attention })
+    if tick != 0 { discard sit.RemoveSource(tick) }
+    if reload != 0 { discard sit.RemoveSource(reload) }
+    badge.With(fn(state badgeState) void { stopWatch(state.watch) })
+    badge.Edit(fn(&state badgeState) void {
+        state = badgeState { active = false watch = .None tick = 0 reload = 0 day = 0 count = -1 connection = 0 account = 0 attention = 0 }
+    })
+    services.DisconnectCollections("tasks", connection)
+    const manager = sinty.AccountsManagerDefault()
+    manager.DisconnectAccountChanged(account)
+    manager.DisconnectNeedsAttention(attention)
+    emitCount(0)
+}
+
+fn queueUpdate() void {
+    if badge.With(fn(state badgeState) bool { state.reload != 0 }) return
+    const id = sit.AddTimeout(sit.PriorityDefault(), 150, fn() bool {
+        badge.Edit(fn(&state badgeState) void { state.reload = 0 })
+        update()
+        false
+    })
+    badge.Edit(fn(&state badgeState) void capture(id) { state.reload = id })
+}
+
+fn dueKey(value String) i32 {
+    const due = tasks.ParseStoredDate(value).At else { return 0 }
+    due.DateKey()
+}
+
+fn knownLists(&root tree.Object) col.Map<bool> {
+    var lists = col.NewMap<bool>()
+    const given = sjson.TakeArray(&root, "lists") else { return lists }
+    var found = $given
+    while true {
+        const entry = found.PopFront() else { break }
+        match entry {
+            Object(fields): {
+                var object = $fields
+                const id = object.Take("id") else { continue }
+                const named = sjson.TextOf(id) else { "" }
+                lists.Set(named, true)
+            }
+            _: {}
+        }
+    }
+    lists
+}
+
+fn isDue($fields own tree.Object, lists col.Map<bool>, today i32) bool {
+    var object = $fields
+    if sjson.TakeBool(&object, "completed", false) return false
+    if object.Take("trashed_at").IsSome() return false
+    if !lists.Has(sjson.TakeText(&object, "list", "")) return false
+    const key = dueKey(sjson.TakeText(&object, "due", ""))
+    key > 0 && key <= today
+}
+
+/// Counts the open tasks of a saved file that are due on a day or before.
+fn CountDue(data String, today i32) i64 {
+    const parsed = tree.Parse(data) else { return 0 }
+    match parsed {
+        Object(fields): {
+            var root = $fields
+            const lists = knownLists(&root)
+            const given = sjson.TakeArray(&root, "tasks") else { return 0 }
+            var items = $given
+            var count i64 = 0
+            while true {
+                const entry = items.PopFront() else { break }
+                match entry {
+                    Object(object): { if isDue($object, lists, today) { count += 1 } }
+                    _: {}
+                }
+            }
+            count
+        }
+        _: 0
+    }
+}
+
+fn savedCount(today i32) i64 {
+    const read = gio.FileGetContents(tasks.DefaultStoragePath()) else { return 0 }
+    const data = read.Text() else { return 0 }
+    CountDue(data, today)
+}
+
+fn numberAt(value String, from u64, until u64) i32 {
+    const parsed = sinty.TryParseInt64(texts.Slice(value, from, until)) else { return 0 }
+    const number = i32.From(parsed) else { return 0 }
+    number
+}
+
+/// Reads the day of a DUE line as year, month and day in one number, or 0.
+fn DueLineDay(value String) i32 {
+    const trimmed = texts.Trim(value)
+    const size = text.ByteLen(trimmed)
+    if size < 8 return 0
+    if size >= 16 && text.EndsWith(trimmed, "Z") {
+        const moment = tasks.UtcMoment(numberAt(trimmed, 0, 4), numberAt(trimmed, 4, 6), numberAt(trimmed, 6, 8), numberAt(trimmed, 9, 11),
+            numberAt(trimmed, 11, 13), numberAt(trimmed, 13, 15)) else { return 0 }
+        return moment.DateKey()
+    }
+    numberAt(trimmed, 0, 8)
+}
+
+/// Tells whether an online task is open and due on a day or before.
+fn OnlineDue(data String, today i32) bool {
+    const parsed = services.ComponentParse(data) else { return false }
+    if parsed.Name == "VTODO" return openAndDue(parsed, today)
+    const todo = parsed.GetChild("VTODO") else { return false }
+    openAndDue(todo, today)
+}
+
+fn openAndDue(found services.Component, today i32) bool {
+    const status = gio.Utf8Strup(found.GetValue("STATUS"))
+    if status == "COMPLETED" || status == "CANCELLED" || found.GetLine("COMPLETED").IsSome() return false
+    const due = found.GetLine("DUE") else { return false }
+    const key = DueLineDay(due.Value)
+    key > 0 && key <= today
+}
+
+fn onlineCount(today i32) i64 {
+    if !services.AccountCollectionsReady("tasks") return 0
+    var count i64 = 0
+    const accounts = services.CollectionAccounts("tasks")
+    var index = 0
+    while index < accounts.Len() {
+        services.AccountCollections(accounts.At(index), "tasks").Each(fn(at i32, remote services.CalendarRemote) void capture(&count, today) {
+            discard at
+            services.AccountCalendarItems(remote).Each(fn(place i32, item services.CalendarItem) void capture(&count, today) {
+                discard place
+                if item.State != "deleted" && OnlineDue(item.Data, today) { count += 1 }
+            })
+        })
+        index += 1
+    }
+    count
+}
+
+fn update() void {
+    const today = tasks.NowLocal().DateKey()
+    const count = savedCount(today) + onlineCount(today)
+    const same = badge.Edit(fn(&state badgeState) bool capture(today, count) {
+        state.day = today
+        const before = state.count
+        state.count = count
+        before == count
+    })
+    if !same { emitCount(count) }
+}
+
+fn emitCount(count i64) void {
+    const bus = sinty.SessionBus() else { return }
+    var shown = sinty.NewVariantBuilder("a{sv}")
+    shown.AddEntry("count", sinty.VariantInt64(count))
+    shown.AddEntry("count-visible", sinty.VariantBool(count > 0))
+    bus.Emit("/dev/sinty/tasks/LauncherEntry", "com.canonical.Unity.LauncherEntry", "Update",
+        sinty.VariantTuple2(sinty.VariantText("application://dev.sinty.tasks.desktop"), shown.End()))
+}

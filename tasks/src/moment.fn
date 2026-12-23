@@ -1,0 +1,134 @@
+package tasks
+
+import sit.gio
+
+/// The zone a moment was written in.
+enum MomentZone {
+    Local
+    Utc
+    Fixed
+}
+
+/// An instant with the zone it is written back in.
+struct Moment {
+    Usec i64
+    Zone MomentZone
+    Offset i32
+
+    fn zoned(self) gio.DateTime {
+        const found = match self.Zone {
+            Local: gio.NewDateTimeFromUnixLocalUsec(self.Usec)
+            Utc: gio.NewDateTimeFromUnixUtcUsec(self.Usec)
+            Fixed: fixedTime(self.Usec, self.Offset)
+        }
+        const time = found else { return epoch() }
+        time
+    }
+
+    /// Returns the instant in the zone of this computer.
+    fn Local(self) gio.DateTime {
+        const time = gio.NewDateTimeFromUnixLocalUsec(self.Usec) else { return epoch() }
+        time
+    }
+
+    /// Returns the seconds since 1970.
+    fn Unix(self) i64 { floorSeconds(self.Usec) }
+
+    /// Tells whether two moments are the same instant.
+    fn Same(self, other Moment) bool { self.Usec == other.Usec }
+
+    /// Orders two moments.
+    fn Compare(self, other Moment) i32 {
+        if self.Usec < other.Usec return -1
+        if self.Usec > other.Usec return 1
+        0
+    }
+
+    /// Returns the moment some seconds later.
+    fn AddSeconds(self, seconds i64) Moment {
+        Moment { Usec = self.Usec + seconds * 1000000 Zone = self.Zone Offset = self.Offset }
+    }
+
+    /// Returns the moment some days later at the same local hour.
+    fn AddDays(self, days i32) Moment {
+        const later = self.Local().AddDays(days) else { return Moment { Usec = self.Usec Zone = self.Zone Offset = self.Offset } }
+        MomentOf(later)
+    }
+
+    /// Writes the moment in its own zone.
+    fn Iso(self) String {
+        const written = self.zoned().FormatIso8601() else { return "" }
+        written
+    }
+
+    /// Formats the moment in the zone of this computer.
+    fn Format(self, pattern String) String {
+        const written = self.Local().Format(pattern) else { return "" }
+        written
+    }
+
+    /// Returns the start of the local day.
+    fn DayStart(self) Moment {
+        const day = self.Local().GetYmd()
+        LocalMoment(day.Year, day.Month, day.Day, 0, 0)
+    }
+
+    /// Returns the local date as one number that orders by day.
+    fn DateKey(self) i32 {
+        const day = self.Local().GetYmd()
+        day.Year * 10000 + day.Month * 100 + day.Day
+    }
+}
+
+fn floorSeconds(usec i64) i64 {
+    const seconds = usec / 1000000
+    if usec < 0 && seconds * 1000000 != usec return seconds - 1
+    seconds
+}
+
+fn fixedTime(usec i64, offset i32) Option<gio.DateTime> {
+    const utc = gio.NewDateTimeFromUnixUtcUsec(usec) else { return .None }
+    utc.ToTimezone(gio.NewTimeZoneOffset(offset))
+}
+
+fn epoch() gio.DateTime {
+    const time = gio.NewDateTimeFromUnixUtc(0) else { panic("no calendar") }
+    time
+}
+
+/// Takes the instant of a date in the zone of this computer.
+fn MomentOf(time gio.DateTime) Moment { Moment { Usec = time.ToUnixUsec() Zone = .Local Offset = 0 } }
+
+/// Returns a moment from the seconds since 1970, in local time.
+fn UnixMoment(seconds i64) Moment { Moment { Usec = seconds * 1000000 Zone = .Local Offset = 0 } }
+
+/// Returns this instant, written in UTC.
+fn NowUtc() Moment { Moment { Usec = gio.GetRealTime() Zone = .Utc Offset = 0 } }
+
+/// Returns this instant, in local time.
+fn NowLocal() Moment { Moment { Usec = gio.GetRealTime() Zone = .Local Offset = 0 } }
+
+/// Returns a local date and time that exists, or nothing.
+fn CheckedMoment(year i32, month i32, day i32, hour i32, minute i32, second i32) Option<Moment> {
+    const time = gio.NewDateTimeLocal(year, month, day, hour, minute, f64.From(second)) else { return .None }
+    .Some(MomentOf(time))
+}
+
+/// Returns a local date and time.
+fn LocalMoment(year i32, month i32, day i32, hour i32, minute i32) Moment {
+    const time = CheckedMoment(year, month, day, hour, minute, 0) else { return UnixMoment(0) }
+    time
+}
+
+/// Returns a UTC date and time that exists, or nothing.
+fn UtcMoment(year i32, month i32, day i32, hour i32, minute i32, second i32) Option<Moment> {
+    const time = gio.NewDateTimeUtc(year, month, day, hour, minute, f64.From(second)) else { return .None }
+    .Some(Moment { Usec = time.ToUnixUsec() Zone = .Utc Offset = 0 })
+}
+
+/// Tells whether two moments, that may be missing, are the same.
+fn SameMoment(left Option<Moment>, right Option<Moment>) bool {
+    const first = left else { return right.IsNone() }
+    const second = right else { return false }
+    first.Same(second)
+}

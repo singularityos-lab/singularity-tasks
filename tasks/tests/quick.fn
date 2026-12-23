@@ -1,0 +1,141 @@
+package tasks
+
+import sinty.collections as col
+import std.text
+
+fn quick(line String) QuickEntry { ParseQuickEntry(line, LocalMoment(2026, 9, 30, 10, 15)) }
+
+fn describeEntry(line String, entry QuickEntry) String {
+    const due = match entry.Due {
+        Some(when): when.Format("%F %T")
+        None: "none"
+    }
+    line + ": title '" + entry.Title + "' due " + due + " rule " + entry.Rrule
+}
+
+fn quickDay(line String, title String, year i32, month i32, day i32) void {
+    const entry = quick(line)
+    if entry.Title == title && !entry.DueHasTime && sameTime(entry.Due, at(year, month, day)) return
+    fail(describeEntry(line, entry))
+}
+
+fn quickTime(line String, title String, year i32, month i32, day i32, hour i32, minute i32) void {
+    const entry = quick(line)
+    if entry.Title == title && entry.DueHasTime && sameTime(entry.Due, LocalMoment(year, month, day, hour, minute)) return
+    fail(describeEntry(line, entry))
+}
+
+fn quickPlain(line String) void {
+    const entry = quick(line)
+    if entry.Title == line && entry.Due.IsNone() && entry.Rrule == "" && !entry.Understood() return
+    fail(describeEntry(line, entry))
+}
+
+fn quickRule(line String, title String, rule String, due Moment) void {
+    const entry = quick(line)
+    if entry.Title == title && entry.Rrule == rule && sameTime(entry.Due, due) return
+    fail(describeEntry(line, entry))
+}
+
+test "quick entries understand days" {
+    quickDay("Buy milk tomorrow", "Buy milk", 2026, 10, 1)
+    quickDay("Call mom today", "Call mom", 2026, 9, 30)
+    quickDay("TODAY call the bank", "call the bank", 2026, 9, 30)
+    quickTime("Take out the trash tonight", "Take out the trash", 2026, 9, 30, 20, 0)
+    quickDay("Dentist next monday", "Dentist", 2026, 10, 5)
+    quickDay("Report on friday", "Report", 2026, 10, 2)
+    quickDay("Gym monday", "Gym", 2026, 10, 5)
+    quickDay("Review wednesday", "Review", 2026, 10, 7)
+    quickDay("Review this wednesday", "Review", 2026, 9, 30)
+    quickDay("Lunch on fri", "Lunch", 2026, 10, 2)
+    quickDay("Pay rent in 3 days", "Pay rent", 2026, 10, 3)
+    quickDay("Renew passport in 2 weeks", "Renew passport", 2026, 10, 14)
+    quickDay("Check in a week", "Check", 2026, 10, 7)
+    quickDay("Car service in 2 months", "Car service", 2026, 11, 30)
+    quickDay("Party on 12 oct", "Party", 2026, 10, 12)
+    quickDay("Party oct 12", "Party", 2026, 10, 12)
+    quickDay("Party on the 12th october", "Party", 2026, 10, 12)
+    quickDay("Trip 3 march", "Trip", 2027, 3, 3)
+    quickDay("Exam 12 october 2027", "Exam", 2027, 10, 12)
+    quickDay("Tax return 2026-10-15", "Tax return", 2026, 10, 15)
+    quickDay("Plan next week", "Plan", 2026, 10, 5)
+    quickDay("Invoices next month", "Invoices", 2026, 10, 1)
+    quickDay("Submit the form by tomorrow", "Submit the form", 2026, 10, 1)
+    quickDay("Pack day after tomorrow", "Pack", 2026, 10, 2)
+    const only = quick("tomorrow")
+    expect(only.Title == "tomorrow" && sameTime(only.Due, at(2026, 10, 1)))
+}
+
+test "quick entries understand hours" {
+    quickTime("Standup 5pm", "Standup", 2026, 9, 30, 17, 0)
+    quickTime("Meet at 17:30", "Meet", 2026, 9, 30, 17, 30)
+    quickTime("Call at 5 pm", "Call", 2026, 9, 30, 17, 0)
+    quickTime("Call at 5:45pm", "Call", 2026, 9, 30, 17, 45)
+    quickTime("Breakfast at 8", "Breakfast", 2026, 10, 1, 8, 0)
+    quickTime("Early 9am", "Early", 2026, 10, 1, 9, 0)
+    quickTime("Lunch at noon", "Lunch", 2026, 9, 30, 12, 0)
+    quickTime("Submit by tomorrow 5pm", "Submit", 2026, 10, 1, 17, 0)
+    quickTime("Dinner friday at 20:00", "Dinner", 2026, 10, 2, 20, 0)
+    quickTime("Flight on 12 oct at 6:30am", "Flight", 2026, 10, 12, 6, 30)
+    quickTime("Midnight snack 12am", "Midnight snack", 2026, 10, 1, 0, 0)
+    quickTime("Cena domani alle 20", "Cena", 2026, 10, 1, 20, 0)
+    quickPlain("Meeting at 25:00")
+    quickPlain("Read chapter 12")
+}
+
+test "quick entries understand repeats, tags and priorities" {
+    quickRule("Water plants every day", "Water plants", "FREQ=DAILY", at(2026, 9, 30))
+    expect(!quick("Water plants every day").DueHasTime)
+    quickRule("Standup every weekday at 9", "Standup", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", LocalMoment(2026, 10, 1, 9, 0))
+    quickRule("Standup every weekday at 11", "Standup", "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", LocalMoment(2026, 9, 30, 11, 0))
+    quickRule("Review every 2 weeks", "Review", "FREQ=WEEKLY;INTERVAL=2", at(2026, 9, 30))
+    quickRule("Yoga every monday", "Yoga", "FREQ=WEEKLY;BYDAY=MO", at(2026, 10, 5))
+    expect(quick("Backup every other day").Rrule == "FREQ=DAILY;INTERVAL=2")
+    quickRule("Rent every month from 1 oct", "Rent from", "FREQ=MONTHLY", at(2026, 10, 1))
+    const report = quick("Report weekly")
+    expect(report.Rrule == "FREQ=WEEKLY" && report.Title == "Report")
+    quickRule("Birthday every year on 3 march", "Birthday", "FREQ=YEARLY", at(2027, 3, 3))
+    const bug = quick("Fix login bug #work #urgent !high")
+    expect(bug.Title == "Fix login bug" && bug.Priority == .High)
+    expect(bug.Tags.Len() == 2 && col.TextAt(bug.Tags, 0) == "work" && col.TextAt(bug.Tags, 1) == "urgent")
+    expect(bug.Due.IsNone() && bug.Understood())
+    const desk = quick("Tidy desk !low #home, #Home")
+    expect(desk.Priority == .Low && desk.Tags.Len() == 1 && col.TextAt(desk.Tags, 0) == "home" && desk.Title == "Tidy desk")
+    const trip = quick("Plan trip !medium tomorrow #travel")
+    expect(trip.Priority == .Medium && trip.Title == "Plan trip" && sameTime(trip.Due, at(2026, 10, 1)))
+    quickPlain("Enjoy the sun at the beach")
+    quickPlain("May the force be with you")
+    quickPlain("Pay 31 feb")
+    quickPlain("Every time it rains")
+    quickPlain("Wow!")
+}
+
+test "quick entries leave alone what they are told to" {
+    const now = LocalMoment(2026, 9, 30, 10, 15)
+    var ignored = col.NewVec<String>()
+    ignored.Push("Work")
+    var options = QuickOptions { Dates = false Repeats = false Priorities = false IgnoredTags = ignored }
+    const line = "Call Anna tomorrow 5pm #work !high every day"
+    const kept = ParseQuickEntryWith(line, now, options)
+    expect(kept.Title == line && !kept.Understood())
+    options.Dates = true
+    options.Repeats = true
+    const partial = ParseQuickEntryWith("Call Anna tomorrow !high #work #home", now, options)
+    expect(partial.Title == "Call Anna !high #work" && partial.Priority == .None)
+    expect(partial.Tags.Len() == 1 && col.TextAt(partial.Tags, 0) == "home")
+    expect(sameTime(partial.Due, at(2026, 10, 1)))
+}
+
+test "quick entries understand Italian" {
+    quickDay("Compra pane domani", "Compra pane", 2026, 10, 1)
+    quickDay("Riunione oggi", "Riunione", 2026, 9, 30)
+    quickDay("Palestra lunedì prossimo", "Palestra", 2026, 10, 5)
+    quickDay("Chiamare Luca lunedi", "Chiamare Luca", 2026, 10, 5)
+    quickDay("Consegna tra 3 giorni", "Consegna", 2026, 10, 3)
+    quickDay("Consegna per domani", "Consegna", 2026, 10, 1)
+    quickDay("Festa il 12 ottobre", "Festa", 2026, 10, 12)
+    quickTime("Film stasera", "Film", 2026, 9, 30, 20, 0)
+    const plants = quick("Innaffiare ogni giorno")
+    expect(plants.Title == "Innaffiare" && plants.Rrule == "FREQ=DAILY")
+    expect(quick("Scrivere ogni 2 settimane").Rrule == "FREQ=WEEKLY;INTERVAL=2")
+}

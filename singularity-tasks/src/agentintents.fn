@@ -1,0 +1,107 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as sjson
+import std.json as json
+import std.text
+import tasks
+
+fn uidSchema() String { "{\"type\":\"object\",\"properties\":{\"uid\":{\"type\":\"string\"}},\"required\":[\"uid\"]}" }
+
+fn writeBrief(&writer sjson.Writer, item tasks.Todo) void {
+    const due = match item.Due {
+        Some(at): at.Iso()
+        None: ""
+    }
+    writer.BeginObject()
+    writer.SetMemberName("uid")
+    writer.AddStringValue(item.Uid)
+    writer.SetMemberName("title")
+    writer.AddStringValue(item.Title)
+    writer.SetMemberName("notes")
+    writer.AddStringValue(item.Notes)
+    writer.SetMemberName("completed")
+    writer.AddBooleanValue(item.Completed)
+    writer.SetMemberName("due")
+    writer.AddStringValue(due)
+    writer.SetMemberName("tags")
+    writer.AddStringValue(item.TagsText())
+    writer.EndObject()
+}
+
+fn briefOf(uid String) String {
+    const item = taskByUid(uid) else { return "null" }
+    var writer = sjson.NewWriter(false)
+    writeBrief(&writer, item)
+    writer.Text()
+}
+
+fn matchingTasks(query String, completed bool, limit i64) String {
+    var writer = sjson.NewWriter(false)
+    writer.BeginArray()
+    var count i64 = 0
+    readStore<void>(fn(store tasks.TaskStore) void capture(&writer, &count, query, completed, limit) {
+        store.Tasks.Each(fn(index i32, item tasks.Todo) void capture(&writer, &count, query, completed, limit) {
+            discard index
+            if item.Trashed() || item.Completed != completed || count == limit return
+            if !text.Equal(query, "") && !item.Matches(query) return
+            writeBrief(&writer, item)
+            count += 1
+        })
+    })
+    writer.EndArray()
+    writer.Text()
+}
+
+fn wantedTask(call sinty.AgentCall, &arguments json.Object) Option<tasks.Todo> {
+    const found = taskByUid(sinty.AgentText(&arguments, "uid"))
+    if found.IsNone() { sinty.FailIntent(call, .NotFound, "no task with this uid") }
+    found
+}
+
+/// Adds what the system agent can do with the tasks.
+fn installIntents(host sinty.AppHost) void {
+    host.AddIntent("task_list", "List tasks, open by default.",
+        "{\"type\":\"object\",\"properties\":{\"completed\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read, fn(call sinty.AgentCall) void {
+            var arguments = sinty.AgentArguments(call)
+            const done = sinty.AgentBool(&arguments, "completed")
+            const limit = sinty.AgentNumber(&arguments, "limit", 100, -1, 2147483647)
+            sinty.ReplyIntent(call, matchingTasks("", done, limit))
+        })
+    host.AddIntent("task_search", "Find open tasks by words.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+        .Read, fn(call sinty.AgentCall) void {
+            var arguments = sinty.AgentArguments(call)
+            sinty.ReplyIntent(call, matchingTasks(sinty.AgentText(&arguments, "query"), false, 100))
+        })
+    host.AddIntent("task_add", "Add a task. The text may say a date, as in the quick add field.",
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}",
+        .Undoable, fn(call sinty.AgentCall) void {
+            var arguments = sinty.AgentArguments(call)
+            const added = quickAddText(sinty.AgentText(&arguments, "text"), false) else {
+                sinty.FailIntent(call, .InvalidArgument, "the task could not be added")
+                return
+            }
+            flush()
+            sinty.ReplyIntent(call, briefOf(added.Uid))
+        })
+    host.AddIntent("task_complete", "Mark a task as done, or open it again.",
+        "{\"type\":\"object\",\"properties\":{\"uid\":{\"type\":\"string\"},\"done\":{\"type\":\"boolean\"}},\"required\":[\"uid\"]}",
+        .Undoable, fn(call sinty.AgentCall) void {
+            var arguments = sinty.AgentArguments(call)
+            const item = wantedTask(call, &arguments) else { return }
+            const given = sinty.AgentRaw(&arguments, "done")
+            const done = given == "" || given == "true"
+            if item.Completed != done { setTaskDone(item.Uid, done) }
+            flush()
+            sinty.ReplyIntent(call, briefOf(item.Uid))
+        })
+    host.AddIntent("task_show", "Open a task in the window.", uidSchema(), .Read, fn(call sinty.AgentCall) void {
+        var arguments = sinty.AgentArguments(call)
+        const item = wantedTask(call, &arguments) else { return }
+        revealTask(item.Uid)
+        sinty.ReplyIntent(call, briefOf(item.Uid))
+    })
+}

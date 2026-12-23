@@ -1,0 +1,118 @@
+package tasks
+
+import keyfile
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as sjson
+import sit.gio
+import std.text
+import texts
+import xdg
+
+/// The file Calendar reads the due tasks from.
+fn CalendarFeedFile() String { "dev.sinty.tasks.json" }
+
+/// The id of the calendar of due tasks.
+fn CalendarFeedId() String { "local-dev.sinty.tasks" }
+
+fn calendarFeedColor() String { "#8f9ba8" }
+
+fn timedMinutes() i64 { 30 }
+
+/// Returns the folder Calendar keeps its calendars in.
+fn CalendarFeedFolder() String { xdg.DataHome() + "/singularity/calendar" }
+
+/// Returns the open tasks with a due date, in order.
+fn CalendarFeedTasks(store TaskStore) col.Vec<Todo> {
+    var result = store.selected(fn(held TaskStore, item Todo) bool {
+        item.Due.IsSome() && !item.Completed && held.Live(item)
+    })
+    result.Sort(fn(left Todo, right Todo) i32 {
+        const first = left.Due else { return 0 }
+        const second = right.Due else { return 0 }
+        const order = first.Compare(second)
+        if order != 0 return order
+        text.Compare(left.Uid, right.Uid)
+    })
+    result
+}
+
+fn feedDescription(store TaskStore, item Todo) String {
+    const about = match store.List(item.ListId) {
+        Some(list): i18n.Fill1(Tr("Due in the %s list of Tasks"), list.Name)
+        None: ""
+    }
+    const notes = texts.Trim(item.Notes)
+    if notes == "" return about
+    if about == "" return notes
+    about + "\n\n" + notes
+}
+
+fn writeFeedTask(&writer sjson.Writer, store TaskStore, item Todo) void {
+    const due = item.Due else { return }
+    const start = if item.DueHasTime { due } else { due.DayStart() }
+    const end = if item.DueHasTime { start.AddSeconds(timedMinutes() * 60) } else { start.AddDays(1) }
+    writer.BeginObject()
+    writeText(&writer, "id", "task-" + item.Uid)
+    writeText(&writer, "title", if item.Title != "" { text.Copy(item.Title) } else { Tr("Untitled Task") })
+    writeText(&writer, "description", feedDescription(store, item))
+    writeText(&writer, "color", "")
+    writer.SetMemberName("all_day")
+    writer.AddBooleanValue(!item.DueHasTime)
+    writeText(&writer, "start_time", MomentOf(start.Local()).Iso())
+    writeText(&writer, "end_time", MomentOf(end.Local()).Iso())
+    writer.EndObject()
+}
+
+/// Writes the due tasks as calendar events.
+fn BuildCalendarFeed(store TaskStore) String {
+    var writer = sjson.NewWriter(true)
+    writer.BeginArray()
+    const items = CalendarFeedTasks(store)
+    var index = 0
+    while index < items.Len() {
+        writeFeedTask(&writer, store, col.At(items, index))
+        index += 1
+    }
+    writer.EndArray()
+    writer.Text()
+}
+
+/// Updates the calendar of due tasks and tells whether it changed; when turned off the file goes away.
+fn WriteCalendarFeed(store TaskStore, folder String, enabled bool) Result<bool, String> {
+    const path = folder + "/" + CalendarFeedFile()
+    if !enabled {
+        if gio.FileTest(path, gio.FileTestExists()) { discard gio.Remove(path) }
+        return .Ok(true)
+    }
+    const data = BuildCalendarFeed(store)
+    if readWhole(path) == data return .Ok(false)
+    discard gio.MkdirWithParents(folder, 493)
+    registerCalendar(folder)
+    const problem = writeWhole(path, data, gio.FileSetContentsFlagsConsistent(), 420)
+    if problem != "" return .Err(problem)
+    .Ok(true)
+}
+
+fn readWhole(path String) String {
+    const read = gio.FileGetContents(path) else { return "" }
+    const content = read.Text() else { return "" }
+    content
+}
+
+fn registerCalendar(folder String) void {
+    const path = folder + "/calendars.ini"
+    var flags = keyfile.NoFlags()
+    flags.KeepComments = true
+    var file = match keyfile.Parse(readWhole(path), flags) {
+        Ok(found): $found
+        Err(_): keyfile.New()
+    }
+    const group = CalendarFeedId()
+    if file.HasGroup(group) return
+    discard file.SetString(group, "name", Tr("Tasks"))
+    discard file.SetString(group, "color", calendarFeedColor())
+    discard file.SetBoolean(group, "visible", true)
+    const problem = writeWhole(path, file.Text(), gio.FileSetContentsFlagsConsistent(), 438)
+    if problem != "" { print("tasks: " + problem) }
+}
