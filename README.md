@@ -9,7 +9,7 @@ Tasks for the [Singularity Desktop Environment](https://github.com/singularityos
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Foundation](https://github.com/mirkobrombin/foundation-lang) 1.7
+- [Foundation](https://github.com/mirkobrombin/foundation-lang) SDK
 - [SIT](https://github.com/singularityos-lab/sit) and [libsinty](https://github.com/singularityos-lab/libsinty)
 
 ## Build & Install

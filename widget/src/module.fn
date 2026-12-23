@@ -1,6 +1,8 @@
 package taskswidget
 
 import sinty
+import sinty.i18n as i18n
+import texts
 
 extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
 
@@ -8,6 +10,7 @@ extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
 var kept Option<sinty.OverviewWidgetProvider> = .None
 
 extern c fn WidgetEntry() String as singularity_tasks_widget_new {
+    i18n.BindDomain("singularity-tasks", i18n.ProgramLocaleDirectory())
     const provider = NewTodayProvider()
     const handle = sinty.OverviewWidgetProviderHandle(provider)
     kept.Edit(fn(&held Option<sinty.OverviewWidgetProvider>) void capture(provider) {
@@ -16,8 +19,16 @@ extern c fn WidgetEntry() String as singularity_tasks_widget_new {
     handle
 }
 
-extern c fn CardEntry(intent String, args String, result String) u64 as singularity_tasks_card_new {
-    const card = NewAgentCard(intent, args, result) else { return 0 }
-    const id = card.Id()
-    (u64.From(id.Generation) << 32) | u64.From(id.Slot)
+extern c fn CardEntry(intent *const u8, args *const u8, result *const u8) String as singularity_tasks_card_new {
+    var name = ""
+    var given = ""
+    var answer = ""
+    // SAFETY: the caller passes three texts that end with a zero and live across this call.
+    unsafe {
+        name = texts.TextFromPointer(intent)
+        given = texts.TextFromPointer(args)
+        answer = texts.TextFromPointer(result)
+    }
+    i18n.BindDomain("singularity-tasks", i18n.ProgramLocaleDirectory())
+    sinty.AgentCardHandle(NewAgentCard(name, given, answer))
 }

@@ -1,7 +1,20 @@
 package tasksbadge
 
+import sinty.shellplugins as shellplugins
+
 extern c fn ModuleAbi() u32 as sinty_module_abi { 1 }
 
-extern c fn ActivateEntry() void as singularity_tasks_badge_activate { Activate() }
-
-extern c fn DeactivateEntry() void as singularity_tasks_badge_deactivate { Deactivate() }
+extern c fn PluginEntry() String as singularity_tasks_badge_plugin {
+    const made = shellplugins.NewShellPlugin(shellplugins.ShellPluginActions {
+        Activate = fn(context shellplugins.PluginContext) void {
+            discard context
+            Activate()
+        }
+        Deactivate = fn(context shellplugins.PluginContext) void {
+            discard context
+            Deactivate()
+        }
+        SettingsWidget = shellplugins.NoSettings
+    })
+    made.Handle()
+}
