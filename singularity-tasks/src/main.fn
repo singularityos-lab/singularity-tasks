@@ -162,6 +162,13 @@ fn isTasksWindow(window sit.Window) bool {
 
 fn main(args [String]) i32 {
     i18n.SetLocale("singularity-tasks", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-tasks")
+    options.Add("new-task", "", tasks.Tr("Start typing a new task"), "")
+    options.Add("background", "", tasks.Tr("Run without a window to deliver reminders"), "")
+    match options.Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
     sinty.RunApp<tasksState>("dev.sinty.tasks", "singularity-tasks", tasks.Tr("Tasks"), true, args, fn(host sinty.AppHost) tasksState {
         discard host
         tasksState { ready = false }
