@@ -190,7 +190,11 @@ fn reload(shown todayView) void {
     })
     var store = savedTasks()
     fillOnline(key, &store)
-    sinty.ClearBox(shown.list)
+    while true {
+        const child = shown.list.GetFirstChild() else { break }
+        shown.list.Remove(child)
+        sit.ReleaseWidget(child)
+    }
     const due = store.Today(now)
     shown.count.SetLabel(if due.Len() > 0 { format.I32(due.Len()) } else { "" })
     if due.Len() == 0 {

@@ -281,7 +281,11 @@ struct TasksWindow {
 
     fn rebuildSidebar(self) void {
         const content = self.sidebar.Content
-        sinty.ClearBox(content)
+        while true {
+            const child = content.GetFirstChild() else { break }
+            content.Remove(child)
+            sit.ReleaseWidget(child)
+        }
         shown.Edit(fn(&state windowState) void { state.views = col.NewVec<viewRow>() })
         const now = tasks.NowLocal()
         const today = readStore<i32>(fn(store tasks.TaskStore) i32 capture(now) { store.Today(now).Len() })
@@ -398,7 +402,13 @@ struct TasksWindow {
         const keep = self.selected()
         const place = self.scroll.GetVadjustment().GetValue()
         self.list.RemoveAll()
-        shown.Edit(fn(&state windowState) void { state.rows = col.NewVec<TaskRow>() })
+        shown.Edit(fn(&state windowState) void {
+            state.rows.Each(fn(index i32, row TaskRow) void {
+                discard index
+                sit.ReleaseWidget(row.Row)
+            })
+            state.rows = col.NewVec<TaskRow>()
+        })
         const now = tasks.NowLocal()
         const page = listPage(now)
         self.heading.SetLabel(page.Heading)
@@ -426,7 +436,10 @@ struct TasksWindow {
         } else {
             self.body.SetVisibleChildName("list")
             match self.body.GetChildByName("none") {
-                Some(stale): self.body.Remove(stale)
+                Some(stale): {
+                    self.body.Remove(stale)
+                    sit.ReleaseWidget(stale)
+                }
                 None: {}
             }
         }
@@ -493,7 +506,10 @@ struct TasksWindow {
             return
         }
         match self.body.GetChildByName("none") {
-            Some(old): self.body.Remove(old)
+            Some(old): {
+                self.body.Remove(old)
+                sit.ReleaseWidget(old)
+            }
             None: {}
         }
         const page = self.emptyPage()
@@ -762,10 +778,18 @@ struct TasksWindow {
         changedNow()
     }
 
+    /// Takes the content of the panel away and ends it with its handlers.
+    fn endDetail(self) void {
+        const content = self.panel.GetChild() else { return }
+        self.panel.UnsetChild()
+        sit.ReleaseWidget(content)
+    }
+
     /// Opens the panel of a task.
     fn ShowTask(self, key u64) void {
         const item = taskAt(key) else { return }
         const detail = NewTaskDetail(self.handle(), item)
+        self.endDetail()
         setDetail(.Some(detail))
         self.panel.SetChild(detail.Root)
         self.pane.SetRevealPanel(true)
@@ -1555,7 +1579,7 @@ struct TasksWindow {
         })
         self.list.AddController(keys)
         self.pane.OnPanelClosed(fn() void capture(window) {
-            window.panel.UnsetChild()
+            window.endDetail()
             setDetail(.None)
             window.syncActions()
         })
