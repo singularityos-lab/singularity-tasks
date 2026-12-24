@@ -235,3 +235,7 @@ install_data('data/share-targets/dev.sinty.tasks.add.ini',
 
 install_data('data/capabilities/dev.sinty.Collab.Task1.ini', 'data/capabilities/dev.sinty.Collab.TaskList1.ini',
   install_dir: get_option('datadir') / 'singularity' / 'capabilities')
+
+install_subdir('guide/C',
+  install_dir: get_option('datadir') / 'singularity' / 'help'
+)
