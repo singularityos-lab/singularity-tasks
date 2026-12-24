@@ -114,5 +114,5 @@ fn registerCalendar(folder String) void {
     discard file.SetString(group, "color", calendarFeedColor())
     discard file.SetBoolean(group, "visible", true)
     const problem = writeWhole(path, file.Text(), gio.FileSetContentsFlagsConsistent(), 438)
-    if problem != "" { print("tasks: " + problem) }
+    if problem != "" { gio.Warning("", "tasks: " + problem) }
 }

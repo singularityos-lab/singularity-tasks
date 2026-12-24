@@ -120,7 +120,8 @@ fn ICalSplitList(value String) col.Vec<String> {
         }
         at += 1
     }
-    result.Push(ICalUnescape(if start < size { texts.Slice(value, start, size) } else { "" }))
+    const end = if at > size { size - 1 } else { size }
+    result.Push(ICalUnescape(if start < end { texts.Slice(value, start, end) } else { "" }))
     result
 }
 
