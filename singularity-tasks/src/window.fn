@@ -156,8 +156,7 @@ struct TasksWindow {
     animator sinty.ListAnimator
     scroll sit.ScrolledWindow
     empty sinty.StatusPage
-    heading sit.Label
-    subtitle sit.Label
+    heading sinty.ViewHeading
     statusBox sit.Box
     statusLabel sit.Label
     statusButton sit.Button
@@ -183,7 +182,6 @@ struct TasksWindow {
             scroll = self.scroll
             empty = self.empty
             heading = self.heading
-            subtitle = self.subtitle
             statusBox = self.statusBox
             statusLabel = self.statusLabel
             statusButton = self.statusButton
@@ -411,10 +409,10 @@ struct TasksWindow {
         })
         const now = tasks.NowLocal()
         const page = listPage(now)
-        self.heading.SetLabel(page.Heading)
-        self.subtitle.SetLabel(page.Subtitle)
-        self.subtitle.SetVisible(page.Subtitle != "")
         const searching = currentQuery() != ""
+        self.heading.Show(page.Heading, !searching)
+        self.heading.Subtitle.SetLabel(page.Subtitle)
+        self.heading.Subtitle.SetVisible(page.Subtitle != "")
         const list = if searching { Option<tasks.TaskList>.None } else { currentList() }
         const locked = readOnlyList(list)
         self.entry.SetVisible(!searching && currentView() != trashView() && !locked)
@@ -1388,8 +1386,8 @@ struct TasksWindow {
             Some(first): self.SelectView("list:" + first.ListId)
             None: {}
         }
-        self.subtitle.SetLabel(i18n.Fill1(tasks.TrN("%d task imported", "%d tasks imported", count), format.I32(count)))
-        self.subtitle.SetVisible(true)
+        self.heading.Subtitle.SetLabel(i18n.Fill1(tasks.TrN("%d task imported", "%d tasks imported", count), format.I32(count)))
+        self.heading.Subtitle.SetVisible(true)
     }
 
     /// Writes a list, or every list, to a calendar file.
@@ -1830,21 +1828,7 @@ fn NewTasksWindow(host sinty.AppHost) TasksWindow {
     discard stack.AddNamed(welcomePage(shell).Root, "welcome")
     const main = sit.NewBox(.Vertical, 0)
     main.SetHexpand(true)
-    const header = sit.NewBox(.Vertical, 2)
-    header.SetMarginStart(28)
-    header.SetMarginEnd(28)
-    header.SetMarginTop(16)
-    header.SetMarginBottom(10)
-    sinty.ApplyViewEdge(header)
-    const heading = sit.NewLabel("")
-    heading.SetXalign(0.0)
-    heading.SetEllipsize(.End)
-    heading.AddCssClass("title-2")
-    header.Append(heading)
-    const subtitle = sit.NewLabel("")
-    subtitle.SetXalign(0.0)
-    subtitle.AddCssClass("dim-label")
-    header.Append(subtitle)
+    const heading = sinty.NewViewHeading(shell, 28)
     const statusBox = sit.NewBox(.Horizontal, 8)
     statusBox.SetMarginTop(4)
     const statusLabel = sit.NewLabel("")
@@ -1858,8 +1842,8 @@ fn NewTasksWindow(host sinty.AppHost) TasksWindow {
     statusButton.SetValign(.Center)
     statusBox.Append(statusButton)
     statusBox.SetVisible(false)
-    header.Append(statusBox)
-    main.Append(header)
+    heading.Root.Append(statusBox)
+    main.Append(heading.Root)
     const entry = buildEntry()
     main.Append(entry)
     const preview = buildPreview(host)
@@ -1923,7 +1907,6 @@ fn NewTasksWindow(host sinty.AppHost) TasksWindow {
         scroll = scroll
         empty = empty
         heading = heading
-        subtitle = subtitle
         statusBox = statusBox
         statusLabel = statusLabel
         statusButton = statusButton
