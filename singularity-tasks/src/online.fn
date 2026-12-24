@@ -415,11 +415,18 @@ fn importOnline(id String, &held onlineList) void {
 
 fn takeOnlineChange(&held onlineList, current tasks.Todo, fresh tasks.Todo, restored bool) void {
     if isPending(held, current) return
-    editTask(current.Key, fn(&item tasks.Todo) void capture(fresh, restored) {
+    const updated = !tasks.SameTask(current, fresh)
+    editTask(current.Key, fn(&item tasks.Todo) void capture(fresh, restored, updated) {
         if restored { item.Position = fresh.Position }
-        if !tasks.SameTask(item, fresh) { tasks.ApplyTask(fresh, &item) }
+        if updated { tasks.ApplyTask(fresh, &item) }
     })
+    if updated { reloadUpdated(current.Key) }
     held.synced.Set(current.Uid, tasks.SnapshotTask(fresh))
+}
+
+fn reloadUpdated(key u64) void {
+    const window = openTasksWindow() else { return }
+    if isDetail(key) { window.ReloadDetail() }
 }
 
 fn dropGone(&held onlineList, mine col.Vec<tasks.Todo>, kept col.Map<bool>) void {

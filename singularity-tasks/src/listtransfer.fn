@@ -738,7 +738,7 @@ fn beginTransfer(source String, account String, stop concurrent.CancellationSour
         fn(result Result<transferDone, String>) void capture($kept, $answer, $watched, lock) {
             const end = match result {
                 Ok(done): endTransfer(kept, done)
-                Err(problem): transferEnd { list = "" problem = text.Copy(problem) }
+                Err(problem): interruptedTransfer(kept, problem)
             }
             setTransferring(false)
             linux.CloseDescriptor(lock)
@@ -754,6 +754,19 @@ fn beginTransfer(source String, account String, stop concurrent.CancellationSour
     setTransferring(false)
     linux.CloseDescriptor(lock)
     tasks.Tr("Couldn't open the transfer lock")
+}
+
+fn interruptedTransfer(plan transferPlan, problem String) transferEnd {
+    match readJournal(plan) {
+        Ok(journal): {
+            match knownDestination(journal.destination) {
+                Some(remote): { discard services.AddAccountCollection(remote) }
+                None: {}
+            }
+        }
+        Err(unread): warnTasks(unread)
+    }
+    transferEnd { list = "" problem = text.Copy(problem) }
 }
 
 fn endTransfer(plan transferPlan, done transferDone) transferEnd {
