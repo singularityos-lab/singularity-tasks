@@ -138,7 +138,7 @@ fn datePopover(window TasksWindow, item tasks.Todo) sit.Popover {
     match item.Due {
         Some(due): {
             const day = due.Local().GetYmd()
-            calendar.SelectDay(day.Year, day.Month - 1, day.Day)
+            calendar.SelectDay(day.Year, day.Month, day.Day)
         }
         None: {}
     }
