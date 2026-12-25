@@ -94,6 +94,7 @@ else
   endif
 
   if foundation_binary == ''
+    run_command('foundation', 'package', 'prepare', meson.current_source_dir() / 'singularity-tasks', check: true)
     custom_target('singularity-tasks',
       output: 'singularity-tasks',
       command: [foundationc, 'build', meson.current_source_dir() / 'singularity-tasks',
@@ -119,6 +120,7 @@ else
   ]
   foreach module : modules
     if module[3] == ''
+      run_command('foundation', 'package', 'prepare', meson.current_source_dir(), check: true)
       bundle = custom_target(module[0] + '-bundle',
         output: module[0] + '-bundle',
         command: [foundationc, 'build-library', meson.current_source_dir() / module[0],

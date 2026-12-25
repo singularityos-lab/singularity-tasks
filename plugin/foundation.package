@@ -8,11 +8,11 @@ native_name singularity_tasks_badge
 target linux
 source src
 dependency tasks 0.1.0 path ../tasks
-dependency sit 1.0.0 path ../../libsinty-own/sit/foundation/sit
-dependency sit.gio 1.0.0 path ../../libsinty-own/sit/foundation/gio
-dependency sinty 0.1.62 path ../../libsinty-own/repo/sinty
-dependency sinty.shellplugins 0.1.0 path ../../libsinty-own/repo/shellplugins
-dependency sinty.services 0.1.23 path ../../libsinty-own/repo/services
-dependency sinty.json 0.1.4 path ../../libsinty-own/repo/json
+dependency sit ^1.0.0 registry foundation
+dependency sit.gio ^1.0.0 registry foundation
+dependency sinty ^0.2.0 registry foundation
+dependency sinty.shellplugins ^0.1.0 registry foundation
+dependency sinty.services ^0.2.0 registry foundation
+dependency sinty.json ^0.1.5 registry foundation
 dependency sinty.collections ^0.1.2 registry foundation
 dependency texts ^0.1.15 registry foundation
