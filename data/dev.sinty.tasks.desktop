@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Tasks
+Name[es]=Tareas
+Name[it]=Attività
 Comment=To-do lists with due dates and reminders
+Comment[es]=Listas de tareas con vencimientos y recordatorios
+Comment[it]=Elenchi di cose da fare con scadenze e promemoria
 Exec=singularity-tasks %U
 Icon=dev.sinty.tasks
 Terminal=false
@@ -8,9 +12,13 @@ Type=Application
 Categories=Office;ProjectManagement;
 X-Sinty-FormFactors=desktop;tablet;phone
 Keywords=todo;to-do;task;tasks;list;checklist;reminder;planner;ics;
+Keywords[es]=tareas;pendientes;lista;recordatorio;planificador;todo;ics;
+Keywords[it]=attività;compiti;cose da fare;elenco;lista;promemoria;agenda;todo;ics;
 StartupWMClass=dev.sinty.tasks
 Actions=new-task;
 
 [Desktop Action new-task]
 Name=New Task
+Name[es]=Nueva tarea
+Name[it]=Nuova attività
 Exec=singularity-tasks --new-task

@@ -1,0 +1,934 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-tasks\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d Day Before"
+msgid_plural "%d Days Before"
+msgstr[0] "%d día antes"
+msgstr[1] "%d días antes"
+
+#, c-format
+msgid "%d Hour Before"
+msgid_plural "%d Hours Before"
+msgstr[0] "%d hora antes"
+msgstr[1] "%d horas antes"
+
+#, c-format
+msgid "%d Minute Before"
+msgid_plural "%d Minutes Before"
+msgstr[0] "%d minuto antes"
+msgstr[1] "%d minutos antes"
+
+#, c-format
+msgid "%d more"
+msgstr "%d más"
+
+#, c-format
+msgid "%d more task"
+msgid_plural "%d more tasks"
+msgstr[0] "%d tarea más"
+msgstr[1] "%d tareas más"
+
+#, c-format
+msgid "%d of %d subtask done"
+msgid_plural "%d of %d subtasks done"
+msgstr[0] "%d de %d subtarea hecha"
+msgstr[1] "%d de %d subtareas hechas"
+
+#, c-format
+msgid "%d task coming up"
+msgid_plural "%d tasks coming up"
+msgstr[0] "%d tarea próxima"
+msgstr[1] "%d tareas próximas"
+
+#, c-format
+msgid "%d task found"
+msgid_plural "%d tasks found"
+msgstr[0] "%d tarea encontrada"
+msgstr[1] "%d tareas encontradas"
+
+#, c-format
+msgid "%d task imported"
+msgid_plural "%d tasks imported"
+msgstr[0] "%d tarea importada"
+msgstr[1] "%d tareas importadas"
+
+#, c-format
+msgid "%d task is deleted from %s."
+msgid_plural "%d tasks are deleted from %s."
+msgstr[0] "%d tarea se elimina de %s."
+msgstr[1] "%d tareas se eliminan de %s."
+
+#, c-format
+msgid "%d task will be deleted forever."
+msgid_plural "Permanently deletes %d tasks."
+msgstr[0] "%d tarea se eliminará para siempre."
+msgstr[1] "%d tareas se eliminarán para siempre."
+
+#, c-format
+msgid "%d time left"
+msgid_plural "%d times left"
+msgstr[0] "queda %d vez"
+msgstr[1] "quedan %d veces"
+
+#, c-format
+msgid "%d to do"
+msgid_plural "%d to do"
+msgstr[0] "%d pendiente"
+msgstr[1] "%d pendientes"
+
+#, c-format
+msgid "%d to do, %d done"
+msgstr "%d pendientes, %d hechas"
+
+#, c-format
+msgid "%s %s"
+msgstr "%s %s"
+
+#, c-format
+msgid "%s (%s)"
+msgstr "%s (%s)"
+
+#, c-format
+msgid "%s Priority"
+msgstr "Prioridad %s"
+
+#, c-format
+msgid "%s and %s"
+msgstr "%s y %s"
+
+#, c-format
+msgid "%s failed with HTTP %u"
+msgstr "%s falló con HTTP %u"
+
+#, c-format
+msgid "%s has no to-do items (VTODO). Events are not imported."
+msgstr "%s no contiene tareas (VTODO). Los eventos no se importan."
+
+#, c-format
+msgid "%s joined the list"
+msgstr "%s se unió a la lista"
+
+#, c-format
+msgid "%s left the list"
+msgstr "%s dejó la lista"
+
+#, c-format
+msgid "%s on %s"
+msgstr "%s: %s"
+
+#, c-format
+msgid "%s priority"
+msgstr "Prioridad %s"
+
+#, c-format
+msgid "%s, %s"
+msgstr "%s, %s"
+
+#, c-format
+msgid "%s, in %s"
+msgstr "%s, en %s"
+
+#, c-format
+msgid "%s, paused"
+msgstr "%s, en pausa"
+
+#, c-format
+msgid "%s, until %s"
+msgstr "%s, hasta el %s"
+
+#, c-format
+msgid "%s. Time for a %d minute break."
+msgid_plural "%s. Time for a %d minute break."
+msgstr[0] "%s. Hora de un descanso de %d minuto."
+msgstr[1] "%s. Hora de un descanso de %d minutos."
+
+#, c-format
+msgid "%s: not found on the server"
+msgstr "%s: no se encontró en el servidor"
+
+#, c-format
+msgid "%s: the item changed on the server"
+msgstr "%s: el elemento cambió en el servidor"
+
+#, c-format
+msgid "%s: the server does not allow this"
+msgstr "%s: el servidor no lo permite"
+
+msgid "A task confirmation is missing from the destination. The local list is kept."
+msgstr "Falta en el destino la confirmación de una tarea. La lista local se conserva."
+
+msgid "A task exceeds Google's title or notes limit. The local list is kept."
+msgstr "Una tarea supera el límite de Google para título o notas. La lista local se conserva."
+
+msgid "A task's parent is missing from the list"
+msgstr "Falta en la lista la tarea principal de una subtarea"
+
+msgid "Account"
+msgstr "Cuenta"
+
+msgid "Add Subtask"
+msgstr "Añadir subtarea"
+
+msgid "Add a Subtask"
+msgstr "Añadir una subtarea"
+
+msgid "Add a task for today"
+msgstr "Añadir una tarea para hoy"
+
+msgid "Add a task, like: Call Anna tomorrow at 5pm #work !high"
+msgstr "Añade una tarea, por ejemplo: Call Anna tomorrow at 5pm #work !high"
+
+msgid "Add another one to this list"
+msgstr "Añadir otra a esta lista"
+
+#, c-format
+msgid "Add “%s”"
+msgstr "Añadir «%s»"
+
+msgid "All Done"
+msgstr "Todo hecho"
+
+msgid "Another list transfer is still running"
+msgstr "Otra transferencia de lista sigue en curso"
+
+#, c-format
+msgid "At %s"
+msgstr "A las %s"
+
+msgid "At a Set Time"
+msgstr "A una hora fija"
+
+msgid "Break"
+msgstr "Descanso"
+
+msgid "Break Is Over"
+msgstr "Terminó el descanso"
+
+msgid "Can't Create the List"
+msgstr "No se puede crear la lista"
+
+msgid "Can't Read Your Tasks"
+msgstr "No se pueden leer las tareas"
+
+msgid "Can't Save Your Tasks"
+msgstr "No se pueden guardar las tareas"
+
+#, c-format
+msgid "Can't save the confirmed destination: %s"
+msgstr "No se puede guardar el destino confirmado: %s"
+
+msgid "Choose a signed-in Google task account for this local list"
+msgstr "Elige una cuenta de Google con sesión iniciada para esta lista local"
+
+msgid "Clear Done Tasks"
+msgstr "Quitar tareas hechas"
+
+msgid "Clear Done Tasks…"
+msgstr "Quitar tareas hechas…"
+
+msgid "Clear Search"
+msgstr "Borrar búsqueda"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Could Not Export"
+msgstr "No se pudo exportar"
+
+msgid "Could Not Import"
+msgstr "No se pudo importar"
+
+#, c-format
+msgid "Could not sync: %s"
+msgstr "No se pudo sincronizar: %s"
+
+msgid "Couldn't add the task"
+msgstr "No se pudo añadir la tarea"
+
+msgid "Couldn't open the transfer lock"
+msgstr "No se pudo abrir el bloqueo de la transferencia"
+
+msgid "Create"
+msgstr "Crear"
+
+#, c-format
+msgid "Created %s"
+msgstr "Creada %s"
+
+msgid "Creating List"
+msgstr "Creando la lista"
+
+msgid "Days"
+msgstr "Días"
+
+msgid "Delete"
+msgstr "Eliminar"
+
+#, c-format
+msgid "Delete %s Forever?"
+msgstr "¿Eliminar %s para siempre?"
+
+#, c-format
+msgid "Delete %s?"
+msgstr "¿Eliminar %s?"
+
+msgid "Delete Forever"
+msgstr "Eliminar para siempre"
+
+msgid "Delete List…"
+msgstr "Eliminar lista…"
+
+msgid "Delete the Done Tasks?"
+msgstr "¿Eliminar las tareas hechas?"
+
+msgid "Delete…"
+msgstr "Eliminar…"
+
+msgid "Done"
+msgstr "Listo"
+
+msgid "Due"
+msgstr "Vencimiento"
+
+#, c-format
+msgid "Due %s"
+msgstr "Vence %s"
+
+#, c-format
+msgid "Due in the %s list of Tasks"
+msgstr "Vence en la lista %s de Tareas"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Empty Trash"
+msgstr "Vaciar la papelera"
+
+msgid "Empty Trash…"
+msgstr "Vaciar papelera…"
+
+msgid "Empty the Trash?"
+msgstr "¿Vaciar la papelera?"
+
+msgid "Every"
+msgstr "Cada"
+
+#, c-format
+msgid "Every %d day"
+msgid_plural "Every %d days"
+msgstr[0] "Cada %d día"
+msgstr[1] "Cada %d días"
+
+#, c-format
+msgid "Every %d month"
+msgid_plural "Every %d months"
+msgstr[0] "Cada %d mes"
+msgstr[1] "Cada %d meses"
+
+#, c-format
+msgid "Every %d week"
+msgid_plural "Every %d weeks"
+msgstr[0] "Cada %d semana"
+msgstr[1] "Cada %d semanas"
+
+#, c-format
+msgid "Every %d year"
+msgid_plural "Every %d years"
+msgstr[0] "Cada %d año"
+msgstr[1] "Cada %d años"
+
+msgid "Every Day"
+msgstr "Todos los días"
+
+msgid "Every Month"
+msgstr "Cada mes"
+
+msgid "Every Week"
+msgstr "Todas las semanas"
+
+msgid "Every Weekday"
+msgstr "Cada día laborable"
+
+msgid "Every Year"
+msgstr "Cada año"
+
+msgid "Every day"
+msgstr "Todos los días"
+
+msgid "Every month"
+msgstr "Cada mes"
+
+msgid "Every week"
+msgstr "Cada semana"
+
+msgid "Every weekday"
+msgstr "Cada día laborable"
+
+msgid "Every year"
+msgstr "Cada año"
+
+msgid "Export All Lists…"
+msgstr "Exportar todas las listas…"
+
+msgid "Export List…"
+msgstr "Exportar lista…"
+
+msgid "Export Tasks"
+msgstr "Exportar tareas"
+
+msgid "Export…"
+msgstr "Exportar…"
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "Find"
+msgstr "Buscar"
+
+msgid "Focus"
+msgstr "Concentración"
+
+msgid "Focus Again"
+msgstr "Concentrarse otra vez"
+
+msgid "Focus Session Done"
+msgstr "Sesión de concentración terminada"
+
+msgid "Focus Timer"
+msgstr "Temporizador de concentración"
+
+#, c-format
+msgid "Focused for %s"
+msgstr "Concentración: %s"
+
+msgid "Google keeps due dates without times. Recurrence, reminders, tags and priorities stay on this device. The local list stays until every task is accepted."
+msgstr "Google guarda las fechas sin hora. La repetición, los recordatorios, las etiquetas y las prioridades quedan en este dispositivo. La lista local se conserva hasta que se acepten todas las tareas."
+
+msgid "Has notes"
+msgstr "Con notas"
+
+msgid "Hide Done Tasks"
+msgstr "Ocultar tareas hechas"
+
+msgid "Hide Subtasks"
+msgstr "Ocultar subtareas"
+
+msgid "High"
+msgstr "Alta"
+
+msgid "Import"
+msgstr "Importar"
+
+msgid "Import Tasks"
+msgstr "Importar tareas"
+
+msgid "Imported"
+msgstr "Importadas"
+
+msgid "Import…"
+msgstr "Importar…"
+
+msgid "Inbox"
+msgstr "Entrada"
+
+#, c-format
+msgid "Invitation sent to %s"
+msgstr "Invitación enviada a %s"
+
+msgid "Invite More People…"
+msgstr "Invitar a más personas…"
+
+#, c-format
+msgid "Its %d open task moves to the trash."
+msgid_plural "Its %d open tasks move to the trash."
+msgstr[0] "Su %d tarea pendiente va a la papelera."
+msgstr[1] "Sus %d tareas pendientes van a la papelera."
+
+msgid "Its tasks move to the trash."
+msgstr "Sus tareas van a la papelera."
+
+msgid "Keep These Words in the Title"
+msgstr "Mantener estas palabras en el título"
+
+msgid "Kept as imported"
+msgstr "Se conserva como se importó"
+
+msgid "Leave Shared List"
+msgstr "Dejar la lista compartida"
+
+msgid "List"
+msgstr "Lista"
+
+msgid "List Name"
+msgstr "Nombre de la lista"
+
+msgid "List Options"
+msgstr "Opciones de la lista"
+
+msgid "List no longer shared"
+msgstr "La lista ya no se comparte"
+
+msgid "Lists"
+msgstr "Listas"
+
+msgid "Local List Kept"
+msgstr "Lista local conservada"
+
+msgid "Low"
+msgstr "Baja"
+
+msgid "Make Top-Level Task"
+msgstr "Convertir en tarea principal"
+
+msgid "Mark Done"
+msgstr "Marcar como hecho"
+
+msgid "Mark as Done"
+msgstr "Marcar como hecha"
+
+msgid "Mark as Not Done"
+msgstr "Marcar como pendiente"
+
+msgid "Medium"
+msgstr "Medio"
+
+msgid "Months"
+msgstr "Meses"
+
+#, c-format
+msgid "Move %s to an Account?"
+msgstr "¿Mover %s a una cuenta?"
+
+msgid "Move List"
+msgstr "Mover lista"
+
+msgid "Move Task to Trash"
+msgstr "Mover tarea a la papelera"
+
+msgid "Move To"
+msgstr "Mover a"
+
+msgid "Move to Account..."
+msgstr "Mover a una cuenta..."
+
+msgid "Move to Trash"
+msgstr "Mover a la papelera"
+
+msgid "Moving List"
+msgstr "Moviendo la lista"
+
+msgid "Never"
+msgstr "Nunca"
+
+msgid "New List"
+msgstr "Nueva lista"
+
+msgid "New List…"
+msgstr "Nueva lista…"
+
+msgid "New Task"
+msgstr "Nueva tarea"
+
+msgid "New Task (Ctrl+N)"
+msgstr "Nueva tarea (Ctrl+N)"
+
+msgid "New task in Tasks"
+msgstr "Nueva tarea en Tareas"
+
+msgid "Next Week"
+msgstr "Próxima semana"
+
+msgid "No Date"
+msgstr "Sin fecha"
+
+msgid "No Matching Tasks"
+msgstr "No hay tareas que coincidan"
+
+msgid "No Tasks"
+msgstr "No hay tareas"
+
+msgid "No Tasks Found"
+msgstr "No se encontraron tareas"
+
+msgid "No focus sessions yet"
+msgstr "Aún no hay sesiones de concentración"
+
+msgid "None"
+msgstr "Ninguno"
+
+msgid "Notes"
+msgstr "Notas"
+
+msgid "Nothing Coming Up"
+msgstr "Nada próximo"
+
+msgid "Nothing Due Today"
+msgstr "Nada vence hoy"
+
+msgid "Nothing due today"
+msgstr "Nada vence hoy"
+
+msgid "Nothing to do"
+msgstr "Nada que hacer"
+
+msgid "Nothing upcoming."
+msgstr "Nada próximo."
+
+msgid "Offline, changes will sync later"
+msgstr "Sin conexión, los cambios se sincronizarán después"
+
+msgid "On"
+msgstr "Activado"
+
+msgid "On This Device"
+msgstr "En este dispositivo"
+
+msgid "Online Accounts"
+msgstr "Cuentas en línea"
+
+msgid "Open"
+msgstr "Abrir"
+
+msgid "Open Settings"
+msgstr "Abrir Ajustes"
+
+msgid "Operation was cancelled"
+msgstr "Se canceló la operación"
+
+#, c-format
+msgid "Overdue, %s"
+msgstr "Vencida, %s"
+
+#, c-format
+msgid "Part of %s"
+msgstr "Parte de %s"
+
+msgid "Pause (Ctrl+P)"
+msgstr "Pausar (Ctrl+P)"
+
+msgid "Pause or Resume Focus Timer"
+msgstr "Pausar o reanudar temporizador"
+
+#, c-format
+msgid "Permanently deletes the task and its subtasks from %s."
+msgstr "Elimina definitivamente la tarea y sus subtareas de %s."
+
+msgid "Permanently deletes the task and its subtasks."
+msgstr "Elimina definitivamente la tarea y sus subtareas."
+
+msgid "Priority"
+msgstr "Prioridad"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Read only"
+msgstr "Solo lectura"
+
+#, c-format
+msgid "Read only, %s"
+msgstr "Solo lectura, %s"
+
+#, c-format
+msgid "Ready for another focus session on %s?"
+msgstr "¿Listo para otra sesión de concentración en %s?"
+
+msgid "Remind Me"
+msgstr "Recordármelo"
+
+#, c-format
+msgid "Reminder at %s"
+msgstr "Recordatorio a las %s"
+
+msgid "Remove Date"
+msgstr "Quitar fecha"
+
+msgid "Rename"
+msgstr "Cambiar nombre"
+
+msgid "Rename List"
+msgstr "Cambiar nombre de la lista"
+
+msgid "Rename List…"
+msgstr "Cambiar nombre de la lista…"
+
+msgid "Rename…"
+msgstr "Cambiar nombre…"
+
+msgid "Repeat"
+msgstr "Repetir"
+
+msgid "Restore"
+msgstr "Restaurar"
+
+msgid "Resume (Ctrl+P)"
+msgstr "Reanudar (Ctrl+P)"
+
+msgid "Resume this transfer with its original account"
+msgstr "Reanuda esta transferencia con su cuenta original"
+
+msgid "Run without a window to deliver reminders"
+msgstr "Ejecutar sin ventana para enviar los recordatorios"
+
+#, c-format
+msgid "Saved tasks were unreadable and moved to %s."
+msgstr "Las tareas guardadas no se podían leer y se movieron a %s."
+
+msgid "Search"
+msgstr "Buscar"
+
+msgid "Search Tasks"
+msgstr "Buscar tareas"
+
+msgid "Search by word or #tag."
+msgstr "Busca por palabra o #etiqueta."
+
+msgid "See what you finished in this list"
+msgstr "Ver lo que terminaste en esta lista"
+
+msgid "Send to…"
+msgstr "Enviar a…"
+
+#, c-format
+msgid "Sent to %s"
+msgstr "Enviado a %s"
+
+msgid "Separate tags with commas"
+msgstr "Separa las etiquetas con comas"
+
+msgid "Set a due date first"
+msgstr "Define antes una fecha de vencimiento"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Settings Are Not Available"
+msgstr "Los ajustes no están disponibles"
+
+msgid "Several destinations match the interrupted transfer. The local list is kept."
+msgstr "Varios destinos coinciden con la transferencia interrumpida. La lista local se conserva."
+
+msgid "Several tasks match the interrupted upload. The local list is kept."
+msgstr "Varias tareas coinciden con la subida interrumpida. La lista local se conserva."
+
+msgid "Share List…"
+msgstr "Compartir lista…"
+
+msgid "Shared List"
+msgstr "Lista compartida"
+
+msgid "Show Done Tasks"
+msgstr "Mostrar tareas hechas"
+
+msgid "Show Subtasks"
+msgstr "Mostrar subtareas"
+
+msgid "Sign in again in Settings"
+msgstr "Vuelve a iniciar sesión en Configuración"
+
+msgid "Skip Break"
+msgstr "Saltar el descanso"
+
+msgid "Start"
+msgstr "Iniciar"
+
+msgid "Start Focus Timer"
+msgstr "Iniciar temporizador de concentración"
+
+msgid "Start Focus Timer (Ctrl+T)"
+msgstr "Iniciar temporizador de concentración (Ctrl+T)"
+
+msgid "Start a list of things to do"
+msgstr "Empezar una lista de cosas por hacer"
+
+msgid "Start typing a new task"
+msgstr "Empezar a escribir una tarea nueva"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Stop Focus Timer"
+msgstr "Detener temporizador de concentración"
+
+msgid "Stop Focus Timer (Ctrl+Shift+T)"
+msgstr "Detener temporizador de concentración (Ctrl+Mayús+T)"
+
+msgid "Stop Sharing"
+msgstr "Dejar de compartir"
+
+msgid "Subtasks"
+msgstr "Subtareas"
+
+msgid "Sync Now"
+msgstr "Sincronizar ahora"
+
+#, c-format
+msgid "Synced with %s"
+msgstr "Sincronizada con %s"
+
+msgid "Synced with this account"
+msgstr "Sincronizada con esta cuenta"
+
+msgid "Syncing…"
+msgstr "Sincronizando…"
+
+msgid "Tags"
+msgstr "Etiquetas"
+
+msgid "Task Reminder"
+msgstr "Recordatorio de tarea"
+
+msgid "Task Title"
+msgstr "Título de la tarea"
+
+#, c-format
+msgid "Task received from %s"
+msgstr "Tarea recibida de %s"
+
+msgid "Tasks"
+msgstr "Tareas"
+
+msgid "Tasks due today or earlier"
+msgstr "Tareas que vencen hoy o antes"
+
+msgid "Tasks from an iCalendar file of another app"
+msgstr "Tareas de un archivo iCalendar de otra aplicación"
+
+msgid "Tasks with a due date after today"
+msgstr "Tareas que vencen después de hoy"
+
+msgid "The account has not confirmed the destination yet. Retry once it appears. The local list is kept."
+msgstr "La cuenta aún no ha confirmado el destino. Reinténtalo cuando aparezca. La lista local se conserva."
+
+msgid "The account has not confirmed the last upload yet. The local list is kept and no duplicate was sent."
+msgstr "La cuenta aún no ha confirmado la última subida. La lista local se conserva y no se envió ningún duplicado."
+
+msgid "The account is not available"
+msgstr "La cuenta no está disponible"
+
+msgid "The destination is unavailable"
+msgstr "El destino no está disponible"
+
+msgid "The destination order differs from the local list. The local list is kept."
+msgstr "El orden de destino es distinto de la lista local. La lista local se conserva."
+
+msgid "The destination record is damaged"
+msgstr "El registro del destino está dañado"
+
+msgid "The destination task differs from the local one. The local list is kept."
+msgstr "La tarea de destino es distinta de la local. La lista local se conserva."
+
+msgid "The interrupted task does not match the saved order"
+msgstr "La tarea interrumpida no coincide con el orden guardado"
+
+msgid "The list contains a circular task hierarchy"
+msgstr "La lista contiene una jerarquía de tareas circular"
+
+msgid "The list contains an empty or repeated task identifier"
+msgstr "La lista contiene un identificador de tarea vacío o repetido"
+
+msgid "The list transfer acknowledgements are damaged"
+msgstr "Las confirmaciones de la transferencia de la lista están dañadas"
+
+msgid "The list transfer record is damaged"
+msgstr "El registro de la transferencia de la lista está dañado"
+
+msgid "The local list changed after the transfer started. The original is kept; check the destination before continuing."
+msgstr "La lista local cambió después de empezar la transferencia. El original se conserva; revisa el destino antes de continuar."
+
+msgid "The local list changed during the transfer and is kept"
+msgstr "La lista local cambió durante la transferencia y se conserva"
+
+#, c-format
+msgid "The server response has an invalid %s"
+msgstr "La respuesta del servidor tiene un %s no válido"
+
+#, c-format
+msgid "The server response has no %s"
+msgstr "La respuesta del servidor no contiene %s"
+
+msgid "The task file is damaged."
+msgstr "El archivo de tareas está dañado."
+
+msgid "This Task"
+msgstr "Esta tarea"
+
+msgid "Time"
+msgstr "Hora"
+
+msgid "Title of the new task"
+msgstr "Título de la nueva tarea"
+
+msgid "To-do lists with due dates, subtasks and reminders"
+msgstr "Listas de tareas con vencimientos, subtareas y recordatorios"
+
+msgid "Today"
+msgstr "Hoy"
+
+msgid "Today's Tasks"
+msgstr "Tareas de hoy"
+
+msgid "Tomorrow"
+msgstr "Mañana"
+
+msgid "Trash"
+msgstr "Papelera"
+
+msgid "Trash Is Empty"
+msgstr "La papelera está vacía"
+
+msgid "Understood from what you typed"
+msgstr "Entendido de lo que escribiste"
+
+msgid "Untitled Task"
+msgstr "Tarea sin título"
+
+msgid "Upcoming"
+msgstr "Próximas"
+
+msgid "View"
+msgstr "Ver"
+
+msgid "Waiting for the account to confirm the destination."
+msgstr "Esperando a que la cuenta confirme el destino."
+
+msgid "Weeks"
+msgstr "Semanas"
+
+msgid "When"
+msgstr "Cuándo"
+
+msgid "When Due"
+msgstr "Al vencer"
+
+msgid "Write it down, with a date such as today or friday"
+msgstr "Escríbela con una fecha, como hoy o viernes"
+
+msgid "Write it down, with a date such as tomorrow or next week"
+msgstr "Escríbela con una fecha, como mañana o la próxima semana"
+
+msgid "Years"
+msgstr "Años"
+
+msgid "Yesterday"
+msgstr "Ayer"
+
+#, c-format
+msgid "You share %s with %s"
+msgstr "Compartes %s con %s"
+
+msgid "done tasks hidden"
+msgstr "tareas hechas ocultas"
+
+msgid "iCalendar Files"
+msgstr "Archivos iCalendar"

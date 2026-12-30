@@ -1,7 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Task Reminders
+Name[es]=Recordatorios de tareas
+Name[it]=Promemoria delle attività
 Comment=Delivers task reminders while Tasks is closed
+Comment[es]=Envía los recordatorios mientras Tareas está cerrado
+Comment[it]=Invia i promemoria quando Attività è chiuso
 Icon=dev.sinty.tasks
 Exec=singularity-tasks --background
 NoDisplay=true
